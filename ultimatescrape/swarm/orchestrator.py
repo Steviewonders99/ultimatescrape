@@ -537,7 +537,13 @@ class Swarm:
         todo = [u for u in dict.fromkeys(urls) if u not in self._pages]
         if not todo:
             return
-        results = await self.fetcher.fetch_many(todo)
+        try:
+            results = await self.fetcher.fetch_many(todo)
+        except BudgetExceeded:
+            raise
+        except Exception as exc:  # noqa: BLE001 - an unreadable page is a search-grounded check, not a failure
+            log.warning("page fetch for verification failed (%s); search grounding for all", exc)
+            results = []
         for res in results:
             text = None
             if res.ok and res.doc is not None:

@@ -656,3 +656,25 @@ async def test_ledger_captures_every_call_including_retries_failures_and_verify(
     assert log[0]["max_tokens"] * 2 == log[3]["max_tokens"]
     assert log[0]["cost_usd"] > 0  # the empty answer was billed and is on the ledger
     assert ledger.summary()["calls_attempted"] == 5
+
+
+async def test_a_failed_page_fetch_falls_back_to_search_grounding(tmp_path, monkeypatch):
+    """A fetcher that raises (or has no fetch_many) never breaks verification: every page is unreadable."""
+    _settings(monkeypatch)
+    url = "https://bfs.example/lang"
+    fbd = {"supply": [finding("k1", url, "Panels recruit in Ticino")]}
+
+    class Broken(PageFetcher):
+        async def fetch_many(self, urls, **_):
+            raise RuntimeError("browser crashed")
+
+    wire = Wire(
+        research_reply(
+            fbd, lambda p: ok(verdict(True, "high", "Panels recruit in Ticino via jobs.ch"))
+        )
+    )
+    result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, Broken())
+    (call,) = wire.verify_calls()
+    assert call["tools"][0]["parameters"]["max_results"] == 4
+    assert result.findings[0]["_verdict"] == "supported"
+    assert result.findings[0]["_verify_mode"] == "search"
