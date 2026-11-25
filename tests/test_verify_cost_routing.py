@@ -172,6 +172,8 @@ def spec_of(*, findings_by_dim, page_mode=True, **over):
         verify_mode="page" if page_mode else "search",
         numeric_fields=("share", "stat", "rate_original"),
         verifier_context="Italian speakers 18+, audio recordings",
+        verifier_models=tuple(CHECK),
+        skip_dead_urls=True,
     )
     kwargs.update(over)
     return SwarmSpec(**kwargs)
@@ -236,20 +238,18 @@ async def test_dead_url_makes_no_verify_call(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("label", "chain"),
+    "label",
     [
-        ("verify", CHECK),
-        ("verify:repair", CHECK),
-        ("quote-check", CHECK),
-        ("it_CH::supply:repair", CHECK),
-        ("it_CH::supply", RESEARCH),
-        ("it_CH::supply::r2", RESEARCH),
-        ("synthesis", RESEARCH),
-        ("recruiter-brief-report", RESEARCH),
-        ("recruiter-brief-extract", RESEARCH),
+        "verify",
+        "verify:repair",
+        "quote-check",
+        "it_CH::supply",
+        "synthesis",
+        "recruiter-brief-extract",
     ],
 )
-async def test_each_label_routes_to_its_model_chain(monkeypatch, label, chain):
+async def test_no_call_is_routed_by_its_label(monkeypatch, label):
+    """Routing is opt-in per spec: an unlabelled or unrouted caller always gets the client's own chain."""
     _settings(monkeypatch)
     seen = []
 
@@ -259,22 +259,38 @@ async def test_each_label_routes_to_its_model_chain(monkeypatch, label, chain):
 
     llm = client(Wire(reply))
     await llm.complete("q", label=label)
-    assert seen == [chain[0]]
+    await llm.complete_json("q", label=label)
+    assert seen == [RESEARCH[0], RESEARCH[0]]
 
 
-def test_check_chain_and_labels_are_env_driven(monkeypatch):
+@pytest.mark.parametrize(
+    ("parent_models", "repair_model"), [(CHECK, CHECK[0]), (None, RESEARCH[0])]
+)
+async def test_a_json_repair_runs_on_its_parent_calls_chain(
+    monkeypatch, parent_models, repair_model
+):
+    _settings(monkeypatch)
+    seen = []
+
+    def reply(p):
+        seen.append(p["model"])
+        return ok("not json at all") if len(seen) == 1 else ok('{"ok": true}')
+
+    llm = client(Wire(reply))
+    data, _ = await llm.complete_json("q", label="verify", models=parent_models)
+    assert data == {"ok": True}
+    assert seen[1] == repair_model
+
+
+def test_check_chain_is_env_driven(monkeypatch):
     monkeypatch.setenv("USCRAPE_CHECK_MODELS", "a/one,b/two")
-    monkeypatch.setenv("USCRAPE_CHECK_LABELS", "verify,extract")
-    s = Settings()
-    assert s.chain_for("verify") == ["a/one", "b/two"]
-    assert s.chain_for("recruiter-brief-extract") == ["a/one", "b/two"]
-    assert s.chain_for("quote") is None  # no longer routed once the label list is overridden
+    assert Settings().check_models == ["a/one", "b/two"]
     monkeypatch.delenv("USCRAPE_CHECK_MODELS")
-    monkeypatch.delenv("USCRAPE_CHECK_LABELS")
     d = Settings()
-    assert d.chain_for("verify") == ["deepseek/deepseek-v4.1-flash", "google/gemma-4-31b-it"]
+    assert d.check_models == ["deepseek/deepseek-v4.1-flash", "google/gemma-4-31b-it"]
     assert d.check_reasoning() == {"enabled": False}
     assert d.verify_search_max_results == 4
+    assert not hasattr(d, "chain_for")
 
 
 def test_price_table_lists_the_check_chain():
@@ -286,20 +302,21 @@ def test_price_table_lists_the_check_chain():
     assert din * 4 <= kin and dout * 4 <= kout
 
 
-async def test_check_route_sends_reasoning_off_and_a_sized_budget(monkeypatch):
+async def test_opted_in_verify_sends_reasoning_off_and_a_sized_budget(tmp_path, monkeypatch):
     _settings(monkeypatch)
-    seen = []
-
-    def reply(p):
-        seen.append(p)
-        return ok('{"a": 1}')
-
-    llm = client(Wire(reply))
-    await llm.complete_json("q", label="verify", max_tokens=1500)
-    assert seen[0]["reasoning"] == {"enabled": False}
-    assert seen[0]["max_tokens"] == 1500
-    await llm.complete_json("q", label="it_CH::supply", max_tokens=8000)
-    assert "reasoning" not in seen[1]
+    url = "https://bfs.example/lang"
+    fbd = {"supply": [finding("k1", url, "Online panels in Ticino recruit participants")]}
+    quote = "Online panels in Ticino recruit participants through regional job boards"
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", quote))))
+    await run_swarm(
+        tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher(pages={url: PAGE_TEXT})
+    )
+    (v,) = wire.verify_calls()
+    assert (
+        v["reasoning"] == {"enabled": False} and v["max_tokens"] == 1500 and v["model"] == CHECK[0]
+    )
+    (u,) = wire.research_calls()
+    assert "reasoning" not in u and u["model"] == RESEARCH[0]
 
 
 # ── 2b. no retry on empty content (check route) ──────────────────────────────
@@ -320,7 +337,9 @@ async def test_no_same_model_retry_on_empty_content_for_check_route(monkeypatch)
         return ok('{"supported": true}')
 
     llm = client(Wire(reply))
-    data, _ = await llm.complete_json("q", label="verify", max_tokens=1500)
+    data, _ = await llm.complete_json(
+        "q", label="verify", max_tokens=1500, models=CHECK, empty_retry=False
+    )
     assert data == {"supported": True}
     # one call on the first model, never at a doubled budget; then the next model
     assert seen == [(CHECK[0], 1500), (CHECK[1], 1500)]
@@ -510,23 +529,116 @@ async def test_page_without_the_quote_falls_back_to_search_rather_than_losing_th
 
 
 async def test_legacy_search_mode_is_unchanged(tmp_path, monkeypatch):
-    """Specs that do not opt in keep N grounded votes on the default verify chain, with the dead-URL skip."""
+    """A spec that does not opt in: N grounded votes on the client's chain (kimi), 2000 tokens, the default
+    WEB_SEARCH_MAX_RESULTS, no reasoning override, and a dead URL is still voted on, then overridden."""
+    _settings(monkeypatch)
+    url, dead = "https://bfs.example/lang", "https://dead.example/x"
+    fbd = {"supply": [finding("k1", url, "Panels recruit in Ticino"), finding("k2", dead, "Gone")]}
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high"))))
+    spec = SwarmSpec(
+        topic="t",
+        targets=[Target("it_CH", "it_CH")],
+        dimensions=[Dimension("supply", "Research {label} supply")],
+        system_prompt="RESEARCH-SYSTEM",
+        output_contract="{}",
+        dedupe_fields=("evidence_key",),
+        url_fields=("url",),
+        verifier_votes=3,
+    )
+    fetcher = PageFetcher(statuses={dead: "dead_404"}, pages={url: PAGE_TEXT})
+    result = await run_swarm(tmp_path, spec, wire, fetcher)
+    calls = wire.verify_calls()
+    assert len(calls) == 6
+    for c in calls:
+        assert c["model"] == RESEARCH[0] and c["max_tokens"] == 2000 and "reasoning" not in c
+        assert c["tools"][0]["parameters"]["max_results"] == config_mod.settings.search_max_results
+    by_key = {f["evidence_key"]: f for f in result.findings}
+    assert by_key["k1"]["_verdict"] == "supported"
+    assert by_key["k2"]["_verdict"] == "refuted" and by_key["k2"]["_verify_calls"] == 3
+    assert fetcher.fetched == []
+
+
+def test_cost_controls_are_off_by_default():
+    spec = SwarmSpec(topic="t", targets=[], dimensions=[], system_prompt="", output_contract="{}")
+    assert spec.verify_mode == "search" and spec.verifier_models is None
+    assert spec.skip_dead_urls is False and spec.verifier_escalate_votes == 0
+    assert spec.research_rounds == 1 and spec.stop_after_supported == 0 and spec.round_units is None
+
+
+async def test_a_refute_of_a_page_longer_than_the_excerpt_goes_to_search(tmp_path, monkeypatch):
+    """The supporting passage sits outside the excerpt the verifier was shown: its confident refute is not final."""
+    _settings(monkeypatch, verify_page_excerpt_chars=2000)
+    url = "https://long.example/report"
+    passage = "Lugano studios offer 30 francs for one-hour recordings."
+    page = ("Ticino panels survey Ticino panels background. " * 120) + passage
+    fbd = {"supply": [finding("k1", url, "Ticino panels survey recruit voice participants")]}
+
+    def verify(p):
+        if p.get("tools"):
+            return ok(verdict(True, "high", passage))
+        assert passage not in _user(p)  # the excerpt really left it out
+        return ok(verdict(False, "high"))
+
+    wire = Wire(research_reply(fbd, verify))
+    result = await run_swarm(
+        tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher(pages={url: page})
+    )
+    assert [bool(c.get("tools")) for c in wire.verify_calls()] == [False, True, True, True]
+    f = result.findings[0]
+    assert (
+        f["_verdict"] == "supported" and f["_verify_mode"] == "search" and f["_escalated"] is True
+    )
+
+
+async def test_a_confident_refute_of_a_fully_shown_page_is_final(tmp_path, monkeypatch):
     _settings(monkeypatch)
     url = "https://bfs.example/lang"
-    fbd = {"supply": [finding("k1", url, "Panels recruit in Ticino")]}
-    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high"))))
-    spec = spec_of(
-        findings_by_dim=fbd,
-        page_mode=False,
-        verifier_votes=3,
-        verifier_escalate_votes=0,
-        numeric_fields=(),
-        verifier_context=None,
+    fbd = {"supply": [finding("k1", url, "Panels in Ticino pay 90 francs")]}
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(False, "high"))))
+    result = await run_swarm(
+        tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher(pages={url: PAGE_TEXT})
     )
-    result = await run_swarm(tmp_path, spec, wire, PageFetcher(pages={url: PAGE_TEXT}))
-    assert len(wire.verify_calls()) == 3
-    assert all(c.get("tools") for c in wire.verify_calls())
-    assert result.findings[0]["_verdict"] == "supported"
+    assert len(wire.verify_calls()) == 1 and result.findings[0]["_verdict"] == "refuted"
+
+
+async def test_verifier_failures_are_logged_at_warning_with_a_count(tmp_path, monkeypatch, caplog):
+    _settings(monkeypatch)
+    url = "https://bfs.example/lang"
+    fbd = {"supply": [finding("k1", url, "Panels in Ticino")]}
+    wire = Wire(research_reply(fbd, lambda p: (500, {"error": {"message": "down"}})))
+    with caplog.at_level("WARNING", logger="uscrape.swarm"):
+        result = await run_swarm(
+            tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher(pages={url: PAGE_TEXT})
+        )
+    assert result.findings[0]["_verdict"] == "unverified"
+    msgs = [r.getMessage() for r in caplog.records if r.name == "uscrape.swarm"]
+    assert any("verifier call failed" in m for m in msgs)
+    assert any(
+        "3 verifier calls failed" in m for m in msgs
+    )  # 1 vote, contested (None), escalated to 3
+
+
+async def test_swarm_result_carries_the_fetched_pages(tmp_path, monkeypatch):
+    _settings(monkeypatch)
+    url, blocked = "https://bfs.example/lang", "https://blocked.example/x"
+    fbd = {
+        "supply": [finding("k1", url, "Online panels in Ticino"), finding("k2", blocked, "Other")]
+    }
+    wire = Wire(
+        research_reply(fbd, lambda p: ok(verdict(True, "high", "Online panels in Ticino recruit")))
+    )
+    result = await run_swarm(
+        tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher(pages={url: PAGE_TEXT})
+    )
+    assert result.pages == {url: PAGE_TEXT, blocked: None}
+
+
+def test_summary_can_leave_the_call_log_out():
+    ledger = Ledger(limit_usd=1)
+    ledger.log_call({"label": "verify", "status": "ok"})
+    assert ledger.summary()["call_log"] == [{"label": "verify", "status": "ok"}]
+    lean = ledger.summary(include_calls=False)
+    assert "call_log" not in lean and lean["calls_attempted"] == 1
 
 
 # ── 5. stop rules ────────────────────────────────────────────────────────────
@@ -569,6 +681,32 @@ async def test_stop_rule_second_round_runs_only_below_n(tmp_path, monkeypatch):
     assert sum(f["_verdict"] == "supported" for f in result.findings) == 6
 
 
+async def test_round_two_runs_only_for_eligible_cells(tmp_path, monkeypatch):
+    _settings(monkeypatch)
+    url = "https://page.example/p"
+    fbd = {
+        "rates": [finding("t0", url, "Thin rates claim")],
+        "supply": [finding("u0", url, "Thin supply")],
+    }
+    page = PAGE_TEXT + " Thin rates claim. Thin supply."
+
+    def verify(p):
+        summary = json.loads(_user(p).split("CLAIM:")[1].strip().split("\n\n")[0])["summary"]
+        return ok(verdict(True, "high", summary))
+
+    wire = Wire(research_reply(fbd, verify))
+    spec = spec_of(
+        findings_by_dim=fbd,
+        stop_after_supported=3,
+        research_rounds=2,
+        round_units=frozenset({"it_CH::rates"}),
+    )
+    result = await run_swarm(tmp_path, spec, wire, PageFetcher(pages={url: page}))
+    second = [c for c in wire.research_calls() if "SECOND ROUND" in _user(c)]
+    assert len(second) == 1 and "Research it_CH rates" in _user(second[0])
+    assert result.stats["round2_units"] == 1
+
+
 async def test_over_cap_findings_are_flagged_not_dropped(tmp_path, monkeypatch):
     _settings(monkeypatch)
     url = "https://page.example/p"
@@ -597,6 +735,7 @@ def test_new_spec_fields_round_trip():
         stop_official_fields={"incidence": "stat"},
         research_rounds=2,
         max_findings_per_unit=8,
+        round_units=frozenset({"it_CH::rates"}),
     )
     rebuilt = SwarmSpec.from_dict(spec.as_dict())
     for name in (
@@ -609,6 +748,8 @@ def test_new_spec_fields_round_trip():
         "research_rounds",
         "max_findings_per_unit",
         "skip_dead_urls",
+        "verifier_models",
+        "round_units",
     ):
         assert getattr(rebuilt, name) == getattr(spec, name), name
 

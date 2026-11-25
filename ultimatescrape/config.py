@@ -107,17 +107,14 @@ class Settings:
             "moonshotai/kimi-k2.6,moonshotai/kimi-k2.5,google/gemma-4-31b-it",
         )
     )
-    #: The cheap, non-reasoning chain for checking work rather than doing research:
-    #: adversarial verification, quote checks and JSON repair. A call is routed here
-    #: when one of its label's tokens (split on ``:``, ``-`` and spaces) is listed in
-    #: ``check_labels``. Research units and synthesis stay on ``models``.
+    #: The cheap, non-reasoning chain for checking work (verification, quote checks).
+    #: Never applied by label: a spec opts in with ``SwarmSpec.verifier_models``
+    #: (OneTake's Recruiter Brief reads this setting). Research units and synthesis
+    #: stay on ``models``.
     check_models: list[str] = field(
         default_factory=lambda: _env_list(
             "USCRAPE_CHECK_MODELS", "deepseek/deepseek-v4.1-flash,google/gemma-4-31b-it"
         )
-    )
-    check_labels: list[str] = field(
-        default_factory=lambda: _env_list("USCRAPE_CHECK_LABELS", "verify,quote,repair")
     )
     #: off | minimal | low | medium | high | default. "off" sends
     #: ``reasoning: {enabled: false}`` (verified live on deepseek-v4.1-flash by
@@ -194,14 +191,6 @@ class Settings:
     linkedin_tiers: list[str] = field(
         default_factory=lambda: _env_list("USCRAPE_LINKEDIN_TIERS", "vendor,mcp,parser,jina")
     )
-
-    def chain_for(self, label: str) -> list[str] | None:
-        """The check chain when ``label`` is checking work, else None (use the caller's chain)."""
-        import re
-
-        wanted = {x.lower() for x in self.check_labels}
-        tokens = {t.lower() for t in re.split(r"[:\-\s]+", label or "") if t}
-        return list(self.check_models) if wanted & tokens and self.check_models else None
 
     def check_reasoning(self) -> dict | None:
         mode = self.check_reasoning_mode

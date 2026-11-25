@@ -53,6 +53,9 @@ class SwarmResult:
     ledger: dict = field(default_factory=dict)
     stats: dict = field(default_factory=dict)
     errors: list[dict] = field(default_factory=list)
+    #: url -> page text fetched for page-mode verification (None: unreadable). Lets a
+    #: caller reuse it instead of fetching the same source again.
+    pages: dict[str, str | None] = field(default_factory=dict)
 
     def as_dict(self) -> dict:
         return {
@@ -85,6 +88,7 @@ class Swarm:
         self.progress = progress or (lambda event, data: None)
         self._pages: dict[str, str | None] = {}
         self._page_stats: dict[str, int] = {}
+        self._verifier_failures = 0
 
     async def __aenter__(self) -> Swarm:
         return self
@@ -240,6 +244,7 @@ class Swarm:
             ledger=self.ledger.summary(),
             stats=stats,
             errors=errors,
+            pages=dict(self._pages),
         )
         store.write_manifest(
             status="aborted" if aborted else "complete",
@@ -476,13 +481,56 @@ class Swarm:
 
     async def _verify(self, spec: SwarmSpec, findings: list[dict]) -> None:
         todo = self._skip_dead(spec, findings)
+        self._verifier_failures = 0
         if spec.verify_mode == "page":
             await self._verify_checked(spec, todo)
         else:
             await self._verify_legacy(spec, todo)
+        if self._verifier_failures:
+            log.warning(
+                "verification: %d verifier calls failed (no verdict); see warnings above",
+                self._verifier_failures,
+            )
         supported = sum(1 for f in findings if f.get("_verdict") == "supported")
         log.info("verification: %d supported, %d refuted", supported, len(findings) - supported)
-        self.progress("verified", {"supported": supported, "total": len(findings)})
+        self.progress(
+            "verified",
+            {"supported": supported, "total": len(findings), "failed": self._verifier_failures},
+        )
+
+    def _vote_kwargs(self, spec: SwarmSpec, grounded: bool) -> dict:
+        """How a verify call is made. ``spec.verifier_models`` opts in to the check chain
+        (reasoning off, a sized budget, 4 search results, no empty-content retry);
+        without it the legacy chain applies: the client's models, 2000 tokens, the
+        default WEB_SEARCH_MAX_RESULTS."""
+        if not spec.verifier_models:
+            return {"max_tokens": 2000}
+        return {
+            "models": list(spec.verifier_models),
+            "reasoning": settings.check_reasoning(),
+            "max_tokens": settings.check_max_tokens,
+            "empty_retry": False,
+            "search_max_results": settings.verify_search_max_results if grounded else None,
+        }
+
+    async def _cast(self, sem: asyncio.Semaphore, prompt: str, spec: SwarmSpec, grounded: bool):
+        async with sem:
+            try:
+                data, _ = await self.llm.complete_json(
+                    prompt,
+                    system=prompts.VERIFIER_SYSTEM,
+                    grounded=grounded,
+                    temperature=0.0,
+                    label="verify",
+                    **self._vote_kwargs(spec, grounded),
+                )
+                return coerce_dict(data, context="verdict")
+            except BudgetExceeded:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._verifier_failures += 1
+                log.warning("verifier call failed: %s: %s", type(exc).__name__, str(exc)[:200])
+                return None
 
     async def _verify_legacy(self, spec: SwarmSpec, findings: list[dict]) -> None:
         sem = asyncio.Semaphore(settings.llm_concurrency)
@@ -490,27 +538,13 @@ class Swarm:
         need = max(1, (len(lenses) // 2) + 1)
         log.info("verifying %d findings with %d lenses each", len(findings), len(lenses))
 
-        async def vote(finding: dict, lens: str) -> dict | None:
-            async with sem:
-                try:
-                    data, _ = await self.llm.complete_json(
-                        prompts.verifier_prompt(finding, lens, spec.topic),
-                        system=prompts.VERIFIER_SYSTEM,
-                        grounded=True,
-                        max_tokens=settings.check_max_tokens,
-                        temperature=0.0,
-                        label="verify",
-                        search_max_results=settings.verify_search_max_results,
-                    )
-                    return coerce_dict(data, context="verdict")
-                except BudgetExceeded:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("verifier failed: %s", exc)
-                    return None
-
         async def judge(finding: dict) -> None:
-            verdicts = await asyncio.gather(*(vote(finding, lens) for lens in lenses))
+            verdicts = await asyncio.gather(
+                *(
+                    self._cast(sem, prompts.verifier_prompt(finding, lens, spec.topic), spec, True)
+                    for lens in lenses
+                )
+            )
             finding["_verify_calls"] = len(lenses)
             finding["_verify_mode"] = "search"
             live = [v for v in verdicts if v]
@@ -556,22 +590,131 @@ class Swarm:
         self._page_stats["fetched"] = self._page_stats.get("fetched", 0) + len(todo)
         self._page_stats["readable"] = sum(1 for v in self._pages.values() if v is not None)
 
+    # ── page-mode verification: one finding ───────────────────────────────────
+
+    @staticmethod
+    def _support(v: dict | None, page: str | None, mode: str) -> tuple[bool, bool]:
+        """(counts as support, quote found on the fetched page). A supporting vote must
+        quote; in page mode the quote must be on the page."""
+        if not v or not v.get("supported"):
+            return False, False
+        quote = str(v.get("quote") or "").strip()
+        if not quote:
+            return False, False
+        on_page = page is not None and check.quote_in_page(quote, page)
+        return (on_page if mode == "page" else True), on_page
+
+    @classmethod
+    def _contested(cls, v: dict | None, page: str | None, mode: str, truncated: bool) -> bool:
+        """A first vote that needs more votes: failed, low-confidence, support without a
+        checkable quote or with corrections, a refute that is not certain, or any refute
+        of a page the verifier saw only part of."""
+        if v is None:
+            return True
+        confidence = str(v.get("confidence") or "").lower()
+        if confidence == "low":
+            return True
+        if v.get("supported"):
+            return not cls._support(v, page, mode)[0] or bool(v.get("corrected"))
+        return confidence != "high" or truncated
+
+    async def _vote(self, sem, spec: SwarmSpec, finding: dict, i: int, url, page, grounded: bool):
+        lenses = list(spec.verifier_lenses) or ["factual accuracy"]
+        shown = None
+        if page is not None:
+            claim_text = " ".join(str(v) for v in prompts.compact_claim(finding).values())
+            shown = check.excerpt(page, claim_text, limit=settings.verify_page_excerpt_chars)
+        text = prompts.check_prompt(
+            finding,
+            lenses[i % len(lenses)],
+            locale=str(finding.get("_target") or finding.get("locale") or ""),
+            profile=spec.verifier_context or "",
+            page=shown,
+            url=url,
+        )
+        return await self._cast(sem, text, spec, grounded)
+
+    async def _decide(self, sem, spec: SwarmSpec, finding: dict) -> dict:
+        """Page-mode verdict for one finding (see ``_verify_checked``)."""
+        base = max(1, spec.verifier_votes)
+        full = max(base, spec.verifier_escalate_votes or base)
+        url = self._primary_url(spec, finding)
+        page = self._pages.get(url) if url else None
+        truncated = page is not None and len(page) > settings.verify_page_excerpt_chars
+        calls = 0
+        escalated = False
+
+        async def votes_of(rng, grounded):
+            return list(
+                await asyncio.gather(
+                    *(self._vote(sem, spec, finding, i, url, page, grounded) for i in rng)
+                )
+            )
+
+        if check.is_numeric(finding, spec.numeric_fields):
+            mode = "search"
+            votes = await votes_of(range(full), True)
+            calls += full
+        else:
+            mode = "page" if page is not None else "search"
+            grounded = mode == "search"
+            votes = await votes_of(range(1), grounded)
+            calls += 1
+            first = votes[0]
+            if mode == "page" and truncated and first is not None and not first.get("supported"):
+                # The verifier saw an excerpt of a longer page: a refute may only mean the
+                # supporting passage was not shown. Search decides.
+                mode, escalated = "search", True
+                votes = await votes_of(range(full), True)
+                calls += full
+            elif full > 1 and self._contested(first, page, mode, truncated):
+                escalated = True
+                votes += await votes_of(range(1, full), grounded)
+                calls += full - 1
+            if mode == "page":
+                need = len(votes) // 2 + 1
+                raw = sum(1 for v in votes if v and v.get("supported"))
+                quoted = sum(self._support(v, page, mode)[0] for v in votes)
+                # Search decides when the votes agree but cannot show it on the page, and
+                # when the page refutes but the verifier saw only an excerpt of it.
+                if (raw >= need and quoted < need) or (quoted < need and truncated):
+                    mode, escalated = "search", True
+                    votes = await votes_of(range(full), True)
+                    calls += full
+        out: dict[str, Any] = {"_verify_mode": mode, "_verify_calls": calls, "_escalated": escalated}
+        live = [v for v in votes if v]
+        if not live:
+            out["_verdict"] = "unverified"
+            return out
+        need = len(votes) // 2 + 1
+        judged = [(v, *self._support(v, page, mode)) for v in live]
+        supporting = sum(1 for _, ok, _ in judged if ok)
+        out["_verdict"] = "supported" if supporting >= need else "refuted"
+        out["_verdict_votes"] = f"{supporting}/{len(live)}"
+        quotes = [(str(v.get("quote")).strip(), on) for v, ok, on in judged if ok]
+        if quotes:
+            best = next((q for q in quotes if q[1]), quotes[0])
+            out["_quote"], out["_quote_checked"] = best
+        else:
+            out["_quote_checked"] = False
+        problems = [p for v in live for p in (v.get("problems") or [])]
+        if problems:
+            out["_problems"] = problems[:6]
+        return out
+
     async def _verify_checked(self, spec: SwarmSpec, findings: list[dict]) -> None:
         """Page-grounded verification with vote escalation (``verify_mode="page"``).
 
         * numeric finding: ``full`` search-grounded votes (the maths reads it);
         * readable page: one ungrounded vote against the page text, escalated to
-          ``full`` page votes when it is low-confidence or contested; when the votes
-          agree but none can quote the page, search-grounded votes decide instead;
+          ``full`` page votes when it is low-confidence or contested; search-grounded
+          votes decide instead when the votes agree but none can quote the page, or
+          when the page is longer than the excerpt shown and the page votes refute;
         * unreadable page: the same, search-grounded.
 
-        A supporting vote must carry a quote; in page mode the quote must be on the
-        page (checked in code). Identical claims on the same URL are checked once.
+        Identical claims on the same URL are checked once.
         """
         sem = asyncio.Semaphore(settings.llm_concurrency)
-        lenses = list(spec.verifier_lenses) or ["factual accuracy"]
-        base = max(1, spec.verifier_votes)
-        full = max(base, spec.verifier_escalate_votes or base)
         urls = [u for f in findings if (u := self._primary_url(spec, f))]
         await self._fetch_pages(urls)
         log.info(
@@ -580,126 +723,7 @@ class Swarm:
             len(set(urls)),
             sum(1 for u in set(urls) if self._pages.get(u)),
         )
-
-        def lens_at(i: int) -> str:
-            return lenses[i % len(lenses)]
-
-        async def vote(finding: dict, lens: str, url: str | None, page: str | None, grounded: bool):
-            shown = None
-            if page is not None:
-                claim_text = " ".join(str(v) for v in prompts.compact_claim(finding).values())
-                shown = check.excerpt(page, claim_text, limit=settings.verify_page_excerpt_chars)
-            text = prompts.check_prompt(
-                finding,
-                lens,
-                locale=str(finding.get("_target") or finding.get("locale") or ""),
-                profile=spec.verifier_context or "",
-                page=shown,
-                url=url,
-            )
-            async with sem:
-                try:
-                    data, _ = await self.llm.complete_json(
-                        text,
-                        system=prompts.VERIFIER_SYSTEM,
-                        grounded=grounded,
-                        max_tokens=settings.check_max_tokens,
-                        temperature=0.0,
-                        label="verify",
-                        search_max_results=settings.verify_search_max_results if grounded else None,
-                    )
-                    return coerce_dict(data, context="verdict")
-                except BudgetExceeded:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("verifier failed: %s", exc)
-                    return None
-
-        def support(v: dict | None, page: str | None, mode: str) -> tuple[bool, bool]:
-            """(counts as support, quote found on the fetched page)."""
-            if not v or not v.get("supported"):
-                return False, False
-            quote = str(v.get("quote") or "").strip()
-            if not quote:
-                return False, False
-            on_page = page is not None and check.quote_in_page(quote, page)
-            return (on_page if mode == "page" else True), on_page
-
-        def contested(v: dict | None, page: str | None, mode: str) -> bool:
-            if v is None:
-                return True
-            confidence = str(v.get("confidence") or "").lower()
-            if confidence == "low":
-                return True
-            if v.get("supported"):
-                return not support(v, page, mode)[0] or bool(v.get("corrected"))
-            # A refute that is not certain could be losing a true finding.
-            return confidence != "high"
-
-        async def decide(finding: dict) -> dict:
-            url = self._primary_url(spec, finding)
-            page = self._pages.get(url) if url else None
-            calls = 0
-            escalated = False
-            if check.is_numeric(finding, spec.numeric_fields):
-                mode = "search"
-                votes = list(
-                    await asyncio.gather(
-                        *(vote(finding, lens_at(i), url, page, True) for i in range(full))
-                    )
-                )
-                calls += full
-            else:
-                mode = "page" if page is not None else "search"
-                grounded = mode == "search"
-                votes = [await vote(finding, lens_at(0), url, page, grounded)]
-                calls += 1
-                if full > 1 and contested(votes[0], page, mode):
-                    escalated = True
-                    votes += await asyncio.gather(
-                        *(vote(finding, lens_at(i), url, page, grounded) for i in range(1, full))
-                    )
-                    calls += full - 1
-                if mode == "page":
-                    need = len(votes) // 2 + 1
-                    raw = sum(1 for v in votes if v and v.get("supported"))
-                    quoted = sum(support(v, page, mode)[0] for v in votes)
-                    if raw >= need and quoted < need:
-                        # The votes agree but cannot show it on the page: the page is
-                        # not readable enough for this claim, so search decides.
-                        mode, escalated = "search", True
-                        votes = list(
-                            await asyncio.gather(
-                                *(vote(finding, lens_at(i), url, page, True) for i in range(full))
-                            )
-                        )
-                        calls += full
-            out: dict[str, Any] = {
-                "_verify_mode": mode,
-                "_verify_calls": calls,
-                "_escalated": escalated,
-            }
-            live = [v for v in votes if v]
-            if not live:
-                out["_verdict"] = "unverified"
-                return out
-            need = len(votes) // 2 + 1
-            judged = [(v, *support(v, page, mode)) for v in live]
-            supporting = sum(1 for _, ok, _ in judged if ok)
-            out["_verdict"] = "supported" if supporting >= need else "refuted"
-            out["_verdict_votes"] = f"{supporting}/{len(live)}"
-            quotes = [(str(v.get("quote")).strip(), on) for v, ok, on in judged if ok]
-            if quotes:
-                best = next((q for q in quotes if q[1]), quotes[0])
-                out["_quote"], out["_quote_checked"] = best
-            else:
-                out["_quote_checked"] = False
-            problems = [p for v in live for p in (v.get("problems") or [])]
-            if problems:
-                out["_problems"] = problems[:6]
-            return out
-
-        memo: dict[str, asyncio.Task] = {}
+        memo: dict[str, asyncio.Future] = {}
         first_of: dict[str, dict] = {}
 
         def key_of(finding: dict) -> str:
@@ -711,7 +735,7 @@ class Swarm:
         async def judge(finding: dict) -> None:
             key = key_of(finding)
             if key not in memo:
-                memo[key] = asyncio.ensure_future(decide(finding))
+                memo[key] = asyncio.ensure_future(self._decide(sem, spec, finding))
                 first_of[key] = finding
             out = dict(await memo[key])
             if first_of[key] is not finding:
@@ -767,7 +791,8 @@ class Swarm:
             below = [
                 (t, d)
                 for t, d in units
-                if not self._satisfied(spec, merged, t, d)
+                if (spec.round_units is None or spec.unit_key(t, d) in spec.round_units)
+                and not self._satisfied(spec, merged, t, d)
                 and not store.has_unit(self._round_key(spec, t, d, round_no))
             ]
             if not below or remaining_s < 60:

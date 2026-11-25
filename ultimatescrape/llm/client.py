@@ -171,24 +171,20 @@ class KimiClient:
     ) -> Completion:
         """One chat completion, walking the model chain until something works.
 
-        Chain precedence: an explicit ``models`` argument, else the check chain when
-        the label is checking work (``settings.chain_for``), else this client's
-        chain. A check-routed call defaults to reasoning off and to
-        ``empty_retry=False``: an empty answer demotes to the next model instead of
-        re-calling the same model at double the budget (backtest batch 1: ~70 billed
-        empty-content retries per locale, all in verification).
+        ``models`` overrides this client's chain for one call; nothing is routed by
+        label. ``empty_retry=False`` makes an empty answer demote to the next model
+        instead of re-calling the same model at double the budget (backtest batch 1:
+        ~70 billed empty-content retries per locale, all in verification); callers
+        that pass a cheap check chain set it.
         """
         messages: list[dict] = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
-        routed = settings.chain_for(label) if models is None else None
-        chain = models or routed or self.models
-        if routed and reasoning is None:
-            reasoning = settings.check_reasoning()
+        chain = models or self.models
         if empty_retry is None:
-            empty_retry = routed is None
+            empty_retry = True
         last_error: Exception | None = None
 
         async with self._sem:
@@ -264,6 +260,7 @@ class KimiClient:
         models: list[str] | None = None,
         reasoning: dict | None = None,
         search_max_results: int | None = None,
+        empty_retry: bool | None = None,
     ) -> tuple[Any, Completion]:
         """Completion whose output is parsed as JSON, with a repair round-trip.
 
@@ -282,6 +279,7 @@ class KimiClient:
             models=models,
             reasoning=reasoning,
             search_max_results=search_max_results,
+            empty_retry=empty_retry,
         )
         try:
             return parse_json_loose(comp.text), comp
@@ -297,6 +295,11 @@ class KimiClient:
                 max_tokens=max_tokens,
                 temperature=0.0,
                 label=f"{label}:repair",
+                # The repair runs on the parent's chain: a check-routed call repairs
+                # on the check chain, an unrouted one on this client's chain.
+                models=models,
+                reasoning=reasoning,
+                empty_retry=empty_retry,
             )
             return parse_json_loose(repair.text), repair
 

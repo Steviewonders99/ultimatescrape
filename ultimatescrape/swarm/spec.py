@@ -112,8 +112,13 @@ class SwarmSpec:
     numeric_fields: tuple[str, ...] = ()
     #: Short context for verifier prompts (profile); replaces the whole topic.
     verifier_context: str | None = None
-    #: A finding whose primary URL is dead is refuted without a verifier call.
-    skip_dead_urls: bool = True
+    #: A finding whose primary URL is dead is refuted without a verifier call. Off by
+    #: default: legacy runs vote, then let the dead URL override the votes.
+    skip_dead_urls: bool = False
+    #: Opt-in model chain for verifier calls (e.g. settings.check_models), sent with
+    #: reasoning off, USCRAPE_CHECK_MAX_TOKENS and USCRAPE_VERIFY_SEARCH_MAX_RESULTS.
+    #: None: the legacy chain (the client's models, 2000 tokens, WEB_SEARCH_MAX_RESULTS).
+    verifier_models: tuple[str, ...] | None = None
     #: Advisory cap per unit (asked of the agent); findings past it are flagged
     #: ``_over_cap`` and still verified, never dropped.
     max_findings_per_unit: int = 0
@@ -125,6 +130,9 @@ class SwarmSpec:
     stop_official_fields: dict[str, str] = field(default_factory=dict)
     #: Research rounds; round 2+ runs only for cells below ``stop_after_supported``.
     research_rounds: int = 1
+    #: Unit keys eligible for round 2+ (None: every cell). Lets a caller spend another
+    #: round only on the cells whose evidence feeds its maths.
+    round_units: frozenset[str] | None = None
     #: Restricts the work matrix to these unit keys. Set on rehydration so a
     #: resumed run reproduces the original plan exactly, including whatever
     #: ``activates_when`` decided the first time — those callables cannot be
@@ -183,6 +191,8 @@ class SwarmSpec:
             "stop_after_supported": self.stop_after_supported,
             "stop_official_fields": dict(self.stop_official_fields),
             "research_rounds": self.research_rounds,
+            "verifier_models": list(self.verifier_models) if self.verifier_models else None,
+            "round_units": sorted(self.round_units) if self.round_units is not None else None,
             "planned_units": [self.unit_key(t, d) for t, d in units],
             "work_units": len(units),
             "notes": self.notes,
@@ -230,7 +240,11 @@ class SwarmSpec:
             verifier_escalate_votes=data.get("verifier_escalate_votes", 0),
             numeric_fields=tuple(data.get("numeric_fields", ())),
             verifier_context=data.get("verifier_context"),
-            skip_dead_urls=data.get("skip_dead_urls", True),
+            skip_dead_urls=data.get("skip_dead_urls", False),
+            verifier_models=tuple(data["verifier_models"]) if data.get("verifier_models") else None,
+            round_units=(
+                frozenset(data["round_units"]) if data.get("round_units") is not None else None
+            ),
             max_findings_per_unit=data.get("max_findings_per_unit", 0),
             stop_after_supported=data.get("stop_after_supported", 0),
             stop_official_fields=dict(data.get("stop_official_fields") or {}),

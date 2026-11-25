@@ -75,8 +75,10 @@ class Ledger:
     def remaining(self) -> float:
         return max(0.0, self.limit_usd - self.cost_usd) if self.limit_usd > 0 else float("inf")
 
-    def summary(self) -> dict:
-        return {
+    def summary(self, *, include_calls: bool = True) -> dict:
+        """Totals, plus the per-call log unless ``include_calls`` is False (a caller
+        that stores the summary twice keeps the log in one place only)."""
+        out = {
             "calls": self.calls,
             "failures": self.failures,
             "prompt_tokens": self.prompt_tokens,
@@ -85,8 +87,10 @@ class Ledger:
             "cost_usd": round(self.cost_usd, 4),
             "limit_usd": self.limit_usd,
             "calls_attempted": len(self.call_log),
-            "call_log": [dict(e) for e in self.call_log],
             "by_model": {
                 m: {**v, "cost_usd": round(v["cost_usd"], 4)} for m, v in self.by_model.items()
             },
         }
+        if include_calls:
+            out["call_log"] = list(self.call_log)
+        return out
