@@ -99,6 +99,32 @@ class SwarmSpec:
     )
     synthesis_prompt: str | None = None
     notes: str = ""
+    # ── verification cost controls (all off by default: legacy behaviour) ──────
+    #: "search": every vote is a search-grounded call (legacy). "page": verify the
+    #: claim against the cited page's fetched text, ungrounded; search grounding only
+    #: when the page is unreadable, for numeric findings, or when the page cannot
+    #: show a quote the votes agree on.
+    verify_mode: str = "search"
+    #: Votes to escalate to when the first is low-confidence or contested (0: never).
+    #: Numeric findings always get this many search-grounded votes.
+    verifier_escalate_votes: int = 0
+    #: A finding with a non-empty value in any of these fields is numeric.
+    numeric_fields: tuple[str, ...] = ()
+    #: Short context for verifier prompts (profile); replaces the whole topic.
+    verifier_context: str | None = None
+    #: A finding whose primary URL is dead is refuted without a verifier call.
+    skip_dead_urls: bool = True
+    #: Advisory cap per unit (asked of the agent); findings past it are flagged
+    #: ``_over_cap`` and still verified, never dropped.
+    max_findings_per_unit: int = 0
+    #: A (target, dimension) cell with this many supported findings is done; a
+    #: further research round runs only for cells below it (0: no stop rule).
+    stop_after_supported: int = 0
+    #: dimension -> field: one supported finding with that field set satisfies the
+    #: cell (e.g. {"incidence": "stat"}: one official statistic).
+    stop_official_fields: dict[str, str] = field(default_factory=dict)
+    #: Research rounds; round 2+ runs only for cells below ``stop_after_supported``.
+    research_rounds: int = 1
     #: Restricts the work matrix to these unit keys. Set on rehydration so a
     #: resumed run reproduces the original plan exactly, including whatever
     #: ``activates_when`` decided the first time — those callables cannot be
@@ -148,6 +174,15 @@ class SwarmSpec:
             "url_fields": list(self.url_fields),
             "verifier_votes": self.verifier_votes,
             "verifier_lenses": list(self.verifier_lenses),
+            "verify_mode": self.verify_mode,
+            "verifier_escalate_votes": self.verifier_escalate_votes,
+            "numeric_fields": list(self.numeric_fields),
+            "verifier_context": self.verifier_context,
+            "skip_dead_urls": self.skip_dead_urls,
+            "max_findings_per_unit": self.max_findings_per_unit,
+            "stop_after_supported": self.stop_after_supported,
+            "stop_official_fields": dict(self.stop_official_fields),
+            "research_rounds": self.research_rounds,
             "planned_units": [self.unit_key(t, d) for t, d in units],
             "work_units": len(units),
             "notes": self.notes,
@@ -191,5 +226,14 @@ class SwarmSpec:
                 data.get("verifier_lenses") or cls.__dataclass_fields__["verifier_lenses"].default
             ),
             notes=data.get("notes", ""),
+            verify_mode=data.get("verify_mode", "search"),
+            verifier_escalate_votes=data.get("verifier_escalate_votes", 0),
+            numeric_fields=tuple(data.get("numeric_fields", ())),
+            verifier_context=data.get("verifier_context"),
+            skip_dead_urls=data.get("skip_dead_urls", True),
+            max_findings_per_unit=data.get("max_findings_per_unit", 0),
+            stop_after_supported=data.get("stop_after_supported", 0),
+            stop_official_fields=dict(data.get("stop_official_fields") or {}),
+            research_rounds=data.get("research_rounds", 1),
             only_units=frozenset(planned) if planned else None,
         )

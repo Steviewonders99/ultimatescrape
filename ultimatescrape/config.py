@@ -67,17 +67,22 @@ def _env_list(name: str, default: str = "") -> list[str]:
 
 
 # Cost per million tokens, USD. Used for the run budget meter. These drift, so
-# treat them as estimates for guardrails, not for invoicing.
+# treat them as estimates for guardrails, not for invoicing (OpenRouter's own
+# ``usage.cost`` is the billed figure). Rows marked * were re-read from the public
+# OpenRouter /api/v1/models listing on 25 Nov 2026.
 PRICE_PER_MTOK: dict[str, tuple[float, float]] = {
-    "moonshotai/kimi-k2.6": (0.60, 2.50),
-    "moonshotai/kimi-k2.5": (0.60, 2.50),
+    "moonshotai/kimi-k2.6": (0.65, 3.41),  # *
+    "moonshotai/kimi-k2.5": (0.50, 2.50),  # *
     "moonshotai/kimi-k3": (3.00, 15.00),
     "moonshotai/kimi-k2.7-code": (0.71, 3.50),
     "moonshotai/kimi-k2": (0.60, 2.50),
     "qwen/qwen3.8-max": (2.00, 6.00),
     "qwen/qwen3.8-2.4t-a95b": (2.00, 6.00),
-    "qwen/qwen3.8-27b": (0.45, 3.20),
-    "google/gemma-4-31b-it": (0.10, 0.30),
+    "qwen/qwen3.8-27b": (0.035, 1.50),  # *
+    "google/gemma-4-31b-it": (0.20, 0.40),  # *
+    # The verify/quote-check chain's head; already approved in the workspace's
+    # OpenRouter guardrails (Demand Intake's fast model since Sep 2026).
+    "deepseek/deepseek-v4.1-flash": (0.14, 0.42),  # *
     "anthropic/claude-haiku-4.5": (0.80, 4.00),
     "anthropic/claude-sonnet-4.6": (3.00, 15.00),
 }
@@ -102,6 +107,27 @@ class Settings:
             "moonshotai/kimi-k2.6,moonshotai/kimi-k2.5,google/gemma-4-31b-it",
         )
     )
+    #: The cheap, non-reasoning chain for checking work rather than doing research:
+    #: adversarial verification, quote checks and JSON repair. A call is routed here
+    #: when one of its label's tokens (split on ``:``, ``-`` and spaces) is listed in
+    #: ``check_labels``. Research units and synthesis stay on ``models``.
+    check_models: list[str] = field(
+        default_factory=lambda: _env_list(
+            "USCRAPE_CHECK_MODELS", "deepseek/deepseek-v4.1-flash,google/gemma-4-31b-it"
+        )
+    )
+    check_labels: list[str] = field(
+        default_factory=lambda: _env_list("USCRAPE_CHECK_LABELS", "verify,quote,repair")
+    )
+    #: off | minimal | low | medium | high | default. "off" sends
+    #: ``reasoning: {enabled: false}`` (verified live on deepseek-v4.1-flash by
+    #: Demand Intake, Sep 2026); "default" sends nothing.
+    check_reasoning_mode: str = field(
+        default_factory=lambda: _env("USCRAPE_CHECK_REASONING", "off").lower()
+    )
+    #: A verdict is ~200-400 tokens of JSON; 1500 leaves headroom without inviting
+    #: a reasoning model to think for 2k tokens and come back empty.
+    check_max_tokens: int = field(default_factory=lambda: _env_i("USCRAPE_CHECK_MAX_TOKENS", 1500))
     referer: str = field(default_factory=lambda: _env("USCRAPE_REFERER", "https://example.com"))
     app_title: str = field(default_factory=lambda: _env("USCRAPE_TITLE", "UltimateScrape"))
 
@@ -133,6 +159,19 @@ class Settings:
     search_context_size: str = field(
         default_factory=lambda: _env("WEB_SEARCH_CONTEXT_SIZE", "low")
     )
+    #: Results injected into a search-grounded verify call (research units keep
+    #: WEB_SEARCH_MAX_RESULTS). Search results are most of a verify prompt.
+    verify_search_max_results: int = field(
+        default_factory=lambda: _env_i("USCRAPE_VERIFY_SEARCH_MAX_RESULTS", 4)
+    )
+    #: A fetched page with fewer words than this is "unreadable" for page-grounded
+    #: verification (a JS shell, a cookie wall) and falls back to search grounding.
+    verify_page_min_words: int = field(
+        default_factory=lambda: _env_i("USCRAPE_VERIFY_PAGE_MIN_WORDS", 80)
+    )
+    verify_page_excerpt_chars: int = field(
+        default_factory=lambda: _env_i("USCRAPE_VERIFY_PAGE_EXCERPT_CHARS", 6000)
+    )
 
     # Storage
     runs_dir: Path = field(
@@ -155,6 +194,22 @@ class Settings:
     linkedin_tiers: list[str] = field(
         default_factory=lambda: _env_list("USCRAPE_LINKEDIN_TIERS", "vendor,mcp,parser,jina")
     )
+
+    def chain_for(self, label: str) -> list[str] | None:
+        """The check chain when ``label`` is checking work, else None (use the caller's chain)."""
+        import re
+
+        wanted = {x.lower() for x in self.check_labels}
+        tokens = {t.lower() for t in re.split(r"[:\-\s]+", label or "") if t}
+        return list(self.check_models) if wanted & tokens and self.check_models else None
+
+    def check_reasoning(self) -> dict | None:
+        mode = self.check_reasoning_mode
+        if mode in ("", "default", "none"):
+            return None
+        if mode in ("off", "false", "0", "disabled"):
+            return {"enabled": False}
+        return {"effort": mode}
 
     def price(self, model: str) -> tuple[float, float]:
         return PRICE_PER_MTOK.get(model, FALLBACK_PRICE)

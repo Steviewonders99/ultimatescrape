@@ -31,6 +31,9 @@ from .json_util import parse_json_loose
 
 log = logging.getLogger("uscrape.llm")
 
+#: Backoff sleep, a module seam so tests do not wait out real backoff.
+_sleep = asyncio.sleep
+
 # Transient upstream conditions worth another attempt on the same model.
 _RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 
@@ -163,14 +166,29 @@ class KimiClient:
         label: str = "agent",
         models: list[str] | None = None,
         reasoning: dict | None = None,
+        search_max_results: int | None = None,
+        empty_retry: bool | None = None,
     ) -> Completion:
-        """One chat completion, walking the model chain until something works."""
+        """One chat completion, walking the model chain until something works.
+
+        Chain precedence: an explicit ``models`` argument, else the check chain when
+        the label is checking work (``settings.chain_for``), else this client's
+        chain. A check-routed call defaults to reasoning off and to
+        ``empty_retry=False``: an empty answer demotes to the next model instead of
+        re-calling the same model at double the budget (backtest batch 1: ~70 billed
+        empty-content retries per locale, all in verification).
+        """
         messages: list[dict] = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
-        chain = models or self.models
+        routed = settings.chain_for(label) if models is None else None
+        chain = models or routed or self.models
+        if routed and reasoning is None:
+            reasoning = settings.check_reasoning()
+        if empty_retry is None:
+            empty_retry = routed is None
         last_error: Exception | None = None
 
         async with self._sem:
@@ -188,13 +206,23 @@ class KimiClient:
                             attempt=attempt,
                             label=label,
                             reasoning=reasoning,
+                            search_max_results=search_max_results,
+                            salvage=empty_retry,
                         )
                     except BudgetExceeded:
                         raise  # a spend ceiling is never retryable
                     except _EmptyContent as exc:
+                        last_error = exc
+                        if not empty_retry:
+                            log.warning(
+                                "[%s] %s returned empty content (finish=%s); next model",
+                                label,
+                                model,
+                                exc.finish_reason,
+                            )
+                            break
                         # Reasoning ate the completion budget. Doubling is the
                         # fix; demoting the model is not.
-                        last_error = exc
                         budget = min(budget * 2, 60_000)
                         log.warning(
                             "[%s] %s returned empty content (finish=%s); retrying at "
@@ -218,7 +246,7 @@ class KimiClient:
                                 exc,
                                 delay,
                             )
-                            await asyncio.sleep(delay)
+                            await _sleep(delay)
                 log.warning("[%s] %s exhausted; falling back", label, model)
 
         raise LLMError(f"[{label}] every model in {chain} failed; last error: {last_error}")
@@ -233,6 +261,9 @@ class KimiClient:
         temperature: float = 0.2,
         label: str = "agent",
         repair_attempts: int = 1,
+        models: list[str] | None = None,
+        reasoning: dict | None = None,
+        search_max_results: int | None = None,
     ) -> tuple[Any, Completion]:
         """Completion whose output is parsed as JSON, with a repair round-trip.
 
@@ -248,6 +279,9 @@ class KimiClient:
             max_tokens=max_tokens,
             temperature=temperature,
             label=label,
+            models=models,
+            reasoning=reasoning,
+            search_max_results=search_max_results,
         )
         try:
             return parse_json_loose(comp.text), comp
@@ -278,6 +312,8 @@ class KimiClient:
         attempt: int,
         label: str,
         reasoning: dict | None = None,
+        search_max_results: int | None = None,
+        salvage: bool = True,
     ) -> Completion:
         payload: dict[str, Any] = {
             "model": model,
@@ -300,9 +336,36 @@ class KimiClient:
                     f"[{label}] grounded call requested but base_url {self.base_url} "
                     "does not support server-side web search; use OpenRouter"
                 )
-            payload["tools"] = [web_search_tool()]
+            payload["tools"] = [web_search_tool(max_results=search_max_results)]
 
-        resp = await self._client.post(f"{self.base_url}/chat/completions", json=payload)
+        # One ledger entry per request that leaves the process, whatever happens
+        # to it: retries, HTTP errors, timeouts and empty answers included. The
+        # generation id is what reconciles a run against OpenRouter's activity.
+        entry: dict[str, Any] = {
+            "label": label,
+            "model": model,
+            "attempt": attempt,
+            "max_tokens": max_tokens,
+            "grounded": grounded,
+            "status": None,
+            "generation_id": None,
+            "cost_usd": None,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+        }
+        try:
+            resp = await self._client.post(f"{self.base_url}/chat/completions", json=payload)
+        except Exception as exc:
+            self._log_call(entry, status=type(exc).__name__)
+            raise
+        if resp.status_code >= 400:
+            try:
+                err_body = resp.json()
+            except Exception:  # noqa: BLE001
+                err_body = {}
+            err_body = err_body if isinstance(err_body, dict) else {}
+            gen = err_body.get("id") if isinstance(err_body.get("id"), str) else None
+            self._log_call(entry, status=f"http_{resp.status_code}", generation_id=gen)
         if resp.status_code in _RETRY_STATUS:
             raise httpx.HTTPStatusError(
                 f"HTTP {resp.status_code}: {resp.text[:300]}",
@@ -310,18 +373,33 @@ class KimiClient:
                 response=resp,
             )
         resp.raise_for_status()
-        data = resp.json()
+        try:
+            data = resp.json()
+        except Exception:
+            self._log_call(entry, status="bad_json")
+            raise
 
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         finish = choice.get("finish_reason")
         usage = data.get("usage") or {}
-        cost = await self.ledger.record(model, usage)
+        gen_id = data.get("id") if isinstance(data.get("id"), str) else None
+        entry.update(
+            generation_id=gen_id,
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+        )
+        try:
+            cost = await self.ledger.record(model, usage)
+        except BudgetExceeded:
+            self._log_call(entry, status="budget_exceeded")
+            raise
 
         text = (msg.get("content") or "").strip()
         used_reasoning = False
         if not text:
-            if attempt < settings.max_attempts:
+            if not salvage or attempt < settings.max_attempts:
+                self._log_call(entry, status="empty", cost_usd=cost)
                 raise _EmptyContent(finish_reason=finish)
             # Out of retries: salvage the reasoning trace rather than lose the call.
             reasoning = msg.get("reasoning") or ""
@@ -332,8 +410,10 @@ class KimiClient:
             text = reasoning.strip()
             used_reasoning = bool(text)
             if not text:
+                self._log_call(entry, status="empty", cost_usd=cost)
                 raise _EmptyContent(finish_reason=finish)
 
+        self._log_call(entry, status="ok", cost_usd=cost)
         return Completion(
             text=text,
             model=model,
@@ -344,6 +424,11 @@ class KimiClient:
             citations=msg.get("annotations") or data.get("citations"),
             used_reasoning_fallback=used_reasoning,
         )
+
+    def _log_call(self, entry: dict, **fields: Any) -> None:
+        log_call = getattr(self.ledger, "log_call", None)
+        if log_call is not None:
+            log_call({**entry, **fields})
 
 
 class _EmptyContent(RuntimeError):

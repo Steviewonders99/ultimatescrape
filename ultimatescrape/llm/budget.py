@@ -28,6 +28,9 @@ class Ledger:
     calls: int = 0
     failures: int = 0
     by_model: dict[str, dict[str, float]] = field(default_factory=dict)
+    #: One entry per request sent, successful or not (label, model, attempt,
+    #: status, generation_id, cost). ``calls`` counts only billed responses.
+    call_log: list[dict] = field(default_factory=list)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     async def record(self, model: str, usage: dict) -> float:
@@ -62,6 +65,9 @@ class Ledger:
             )
         return delta
 
+    def log_call(self, entry: dict) -> None:
+        self.call_log.append(dict(entry))
+
     async def note_failure(self) -> None:
         async with self._lock:
             self.failures += 1
@@ -78,6 +84,8 @@ class Ledger:
             "reasoning_tokens": self.reasoning_tokens,
             "cost_usd": round(self.cost_usd, 4),
             "limit_usd": self.limit_usd,
+            "calls_attempted": len(self.call_log),
+            "call_log": [dict(e) for e in self.call_log],
             "by_model": {
                 m: {**v, "cost_usd": round(v["cost_usd"], 4)} for m, v in self.by_model.items()
             },
