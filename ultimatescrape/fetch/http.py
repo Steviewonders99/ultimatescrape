@@ -34,6 +34,8 @@ from .politeness import HostGate, RobotsCache, host_of
 log = logging.getLogger("uscrape.fetch")
 
 _RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
+#: Liveness answers that mean "this client may not read it", not "it is gone".
+_BLOCKED_STATUS = {401, 403, 429}
 _HTML_TYPES = ("text/html", "application/xhtml", "application/xml", "text/xml")
 _TEXTUAL = _HTML_TYPES + ("text/plain", "application/json", "text/markdown")
 
@@ -275,6 +277,10 @@ class Fetcher:
                     return url, "ok"
                 if resp.status_code < 400:
                     return url, "redirect_ok"
+                if resp.status_code in _BLOCKED_STATUS:
+                    # Auth walls, bot blocks and rate limits say nothing about whether the
+                    # page exists (census.gov answers bots with 403): blocked, not dead.
+                    return url, f"blocked_{resp.status_code}"
                 return url, f"dead_{resp.status_code}"
             except httpx.TimeoutException:
                 return url, "dead_timeout"

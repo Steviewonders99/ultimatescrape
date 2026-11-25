@@ -222,6 +222,9 @@ class Swarm:
             "findings_verified": sum(1 for f in merged if f.get("_verdict") == "supported"),
             "findings_refuted": sum(1 for f in merged if f.get("_verdict") == "refuted"),
             "urls_dead": sum(1 for f in merged if str(f.get("_url_status", "")).startswith("dead")),
+            "urls_blocked": sum(
+                1 for f in merged if str(f.get("_url_status", "")).startswith("blocked")
+            ),
             "findings_over_cap": sum(1 for f in merged if f.get("_over_cap")),
             "verify_calls": sum(int(f.get("_verify_calls") or 0) for f in merged),
             "verify_escalated": sum(1 for f in merged if f.get("_escalated")),
@@ -716,6 +719,11 @@ class Swarm:
         """
         sem = asyncio.Semaphore(settings.llm_concurrency)
         urls = [u for f in findings if (u := self._primary_url(spec, f))]
+        # A blocked URL (401/403/429 at the liveness check) cannot be fetched either:
+        # it is unreadable, so its claim is verified through search, never refuted for it.
+        for f in findings:
+            if str(f.get("_url_status", "")).startswith("blocked") and (u := self._primary_url(spec, f)):
+                self._pages.setdefault(u, None)
         await self._fetch_pages(urls)
         log.info(
             "verifying %d findings (page mode, %d pages, %d readable)",

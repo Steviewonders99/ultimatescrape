@@ -819,3 +819,77 @@ async def test_a_failed_page_fetch_falls_back_to_search_grounding(tmp_path, monk
     assert call["tools"][0]["parameters"]["max_results"] == 4
     assert result.findings[0]["_verdict"] == "supported"
     assert result.findings[0]["_verify_mode"] == "search"
+
+
+# ── blocked is not dead (incidence-math investigation: census.gov bot-block 403s) ──
+
+
+@pytest.mark.parametrize(
+    ("status", "label"),
+    [
+        (401, "blocked_401"),
+        (403, "blocked_403"),
+        (429, "blocked_429"),
+        (404, "dead_404"),
+        (410, "dead_410"),
+    ],
+)
+async def test_check_urls_marks_401_403_429_blocked_and_404_410_dead(status, label):
+    from ultimatescrape.fetch.http import Fetcher
+
+    fetcher = Fetcher(respect_robots=False)
+    await fetcher._client.aclose()
+    fetcher._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(status))
+    )
+    try:
+        assert await fetcher.check_urls(["https://www.census.gov/x"]) == {
+            "https://www.census.gov/x": label
+        }
+    finally:
+        await fetcher.aclose()
+
+
+async def test_a_blocked_url_is_verified_through_search_and_never_forced_refuted(
+    tmp_path, monkeypatch
+):
+    _settings(monkeypatch)
+    blocked, dead = "https://www.census.gov/acs/lang", "https://gone.example/x"
+    fbd = {
+        "supply": [
+            finding("k-blocked", blocked, "Census says 13% speak Spanish at home"),
+            finding("k-dead", dead, "A page that no longer exists"),
+        ]
+    }
+    wire = Wire(
+        research_reply(fbd, lambda p: ok(verdict(True, "high", "13% speak Spanish at home")))
+    )
+    fetcher = PageFetcher(
+        statuses={blocked: "blocked_403", dead: "dead_404"}, pages={blocked: PAGE_TEXT}
+    )
+    result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, fetcher)
+    by_key = {f["evidence_key"]: f for f in result.findings}
+    (call,) = wire.verify_calls()  # only the blocked finding is verified, and through search
+    assert blocked in _user(call) and call["tools"][0]["type"] == "openrouter:web_search"
+    assert blocked not in fetcher.fetched  # a blocked page is not fetched again
+    assert by_key["k-blocked"]["_verdict"] == "supported"
+    assert by_key["k-blocked"]["_verify_mode"] == "search"
+    assert by_key["k-dead"]["_verdict"] == "refuted" and by_key["k-dead"]["_verify_calls"] == 0
+    assert result.stats["urls_blocked"] == 1 and result.stats["urls_dead"] == 1
+
+
+async def test_legacy_mode_does_not_override_a_blocked_url_to_refuted(tmp_path, monkeypatch):
+    _settings(monkeypatch)
+    blocked = "https://www.census.gov/acs/lang"
+    fbd = {"supply": [finding("k1", blocked, "Census says 13% speak Spanish at home")]}
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high"))))
+    spec = spec_of(
+        findings_by_dim=fbd,
+        page_mode=False,
+        verifier_votes=3,
+        verifier_models=None,
+        skip_dead_urls=False,
+        verifier_escalate_votes=0,
+    )
+    result = await run_swarm(tmp_path, spec, wire, PageFetcher(statuses={blocked: "blocked_403"}))
+    assert result.findings[0]["_verdict"] == "supported"
