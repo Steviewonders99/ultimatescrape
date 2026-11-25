@@ -43,6 +43,13 @@ log = logging.getLogger("uscrape.swarm")
 ProgressFn = Callable[[str, dict], None]
 
 
+def _is_dead(status: object) -> bool:
+    """A URL that does not resolve: dead_<code>, a timeout or connect failure, or an invalid URL.
+    blocked_401/403/429 is not dead (the page may exist; this client may not read it)."""
+    text = str(status or "")
+    return text.startswith("dead") or text == "invalid"
+
+
 @dataclass
 class SwarmResult:
     run_id: str
@@ -221,7 +228,7 @@ class Swarm:
             "findings_unique": len(merged),
             "findings_verified": sum(1 for f in merged if f.get("_verdict") == "supported"),
             "findings_refuted": sum(1 for f in merged if f.get("_verdict") == "refuted"),
-            "urls_dead": sum(1 for f in merged if str(f.get("_url_status", "")).startswith("dead")),
+            "urls_dead": sum(1 for f in merged if _is_dead(f.get("_url_status"))),
             "urls_blocked": sum(
                 1 for f in merged if str(f.get("_url_status", "")).startswith("blocked")
             ),
@@ -253,7 +260,8 @@ class Swarm:
             status="aborted" if aborted else "complete",
             finished_at=utcnow(),
             stats=stats,
-            ledger=result.ledger,
+            # A summary on disk; the per-call log stays with the caller (SwarmResult.ledger).
+            ledger=self.ledger.summary(include_calls=False),
             errors=errors,
         )
         store._atomic_write(store.root / "findings.json", {"findings": merged})
@@ -471,7 +479,7 @@ class Swarm:
         todo = []
         for finding in findings:
             status = str(finding.get("_url_status", ""))
-            if status.startswith("dead"):
+            if _is_dead(status):
                 finding["_verdict"] = "refuted"
                 finding["_verify_calls"] = 0
                 finding["_verify_mode"] = "skipped_dead_url"
@@ -561,7 +569,7 @@ class Swarm:
             if problems:
                 finding["_problems"] = problems[:6]
             # A URL that does not resolve overrides any amount of model agreement.
-            if str(finding.get("_url_status", "")).startswith("dead"):
+            if _is_dead(finding.get("_url_status")):
                 finding["_verdict"] = "refuted"
                 finding.setdefault("_problems", []).insert(
                     0, f"primary URL unreachable ({finding['_url_status']})"
@@ -608,10 +616,10 @@ class Swarm:
         return (on_page if mode == "page" else True), on_page
 
     @classmethod
-    def _contested(cls, v: dict | None, page: str | None, mode: str, truncated: bool) -> bool:
+    def _contested(cls, v: dict | None, page: str | None, mode: str) -> bool:
         """A first vote that needs more votes: failed, low-confidence, support without a
-        checkable quote or with corrections, a refute that is not certain, or any refute
-        of a page the verifier saw only part of."""
+        checkable quote or with corrections, or a refute that is not certain. (A refute of
+        a page the verifier saw only part of goes to search in _decide.)"""
         if v is None:
             return True
         confidence = str(v.get("confidence") or "").lower()
@@ -619,7 +627,7 @@ class Swarm:
             return True
         if v.get("supported"):
             return not cls._support(v, page, mode)[0] or bool(v.get("corrected"))
-        return confidence != "high" or truncated
+        return confidence != "high"
 
     async def _vote(self, sem, spec: SwarmSpec, finding: dict, i: int, url, page, grounded: bool):
         lenses = list(spec.verifier_lenses) or ["factual accuracy"]
@@ -670,7 +678,7 @@ class Swarm:
                 mode, escalated = "search", True
                 votes = await votes_of(range(full), True)
                 calls += full
-            elif full > 1 and self._contested(first, page, mode, truncated):
+            elif full > 1 and self._contested(first, page, mode):
                 escalated = True
                 votes += await votes_of(range(1, full), grounded)
                 calls += full - 1

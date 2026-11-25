@@ -893,3 +893,51 @@ async def test_legacy_mode_does_not_override_a_blocked_url_to_refuted(tmp_path, 
     )
     result = await run_swarm(tmp_path, spec, wire, PageFetcher(statuses={blocked: "blocked_403"}))
     assert result.findings[0]["_verdict"] == "supported"
+
+
+async def test_an_invalid_url_is_treated_as_dead(tmp_path, monkeypatch):
+    _settings(monkeypatch)
+    bad = "https://bad host.example/x"
+    fbd = {"supply": [finding("k1", bad, "A claim with an invalid URL")]}
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", "x"))))
+    result = await run_swarm(
+        tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher(statuses={bad: "invalid"})
+    )
+    assert wire.verify_calls() == []
+    f = result.findings[0]
+    assert f["_verdict"] == "refuted" and f["_verify_mode"] == "skipped_dead_url"
+    assert result.stats["urls_dead"] == 1
+
+
+async def test_legacy_mode_refutes_an_invalid_url_after_voting(tmp_path, monkeypatch):
+    _settings(monkeypatch)
+    bad = "https://bad host.example/x"
+    fbd = {"supply": [finding("k1", bad, "A claim with an invalid URL")]}
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high"))))
+    spec = spec_of(
+        findings_by_dim=fbd,
+        page_mode=False,
+        verifier_votes=3,
+        verifier_models=None,
+        skip_dead_urls=False,
+        verifier_escalate_votes=0,
+    )
+    result = await run_swarm(tmp_path, spec, wire, PageFetcher(statuses={bad: "invalid"}))
+    assert result.findings[0]["_verdict"] == "refuted"
+
+
+async def test_the_manifest_on_disk_carries_a_ledger_summary_not_the_call_log(
+    tmp_path, monkeypatch
+):
+    _settings(monkeypatch)
+    url = "https://bfs.example/lang"
+    fbd = {"supply": [finding("k1", url, "Online panels in Ticino recruit participants")]}
+    quote = "Online panels in Ticino recruit participants through regional job boards"
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", quote))))
+    result = await run_swarm(
+        tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher(pages={url: PAGE_TEXT})
+    )
+    (manifest_path,) = list(tmp_path.glob("*/manifest.json"))
+    manifest = json.loads(manifest_path.read_text())
+    assert "call_log" not in manifest["ledger"] and manifest["ledger"]["calls_attempted"] == 2
+    assert len(result.ledger["call_log"]) == 2  # still in memory for the caller
