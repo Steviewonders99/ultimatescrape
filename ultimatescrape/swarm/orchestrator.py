@@ -440,7 +440,7 @@ class Swarm:
 
         log.info("validating %d claimed URLs", len(urls))
         statuses = await self.fetcher.check_urls(sorted(urls))
-        dead = sum(1 for s in statuses.values() if s.startswith("dead") or s == "invalid")
+        dead = sum(1 for s in statuses.values() if _is_dead(s))
 
         for finding in findings:
             per_field = {}
