@@ -19,6 +19,11 @@ class JsonRecoveryError(ValueError):
     """The model's output could not be parsed as JSON by any strategy."""
 
 
+def strip_fences(text: str) -> str:
+    """The text without a surrounding Markdown code fence (```json ... ```)."""
+    return _FENCE.sub("", (text or "").strip())
+
+
 def parse_json_loose(text: str) -> Any:
     if not text or not text.strip():
         raise JsonRecoveryError("empty model output")

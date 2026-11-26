@@ -156,16 +156,21 @@ class Settings:
     search_context_size: str = field(
         default_factory=lambda: _env("WEB_SEARCH_CONTEXT_SIZE", "low")
     )
-    #: Results injected into a search-grounded verify call (research units keep
+    #: Results per search in a search-grounded verify call (research units keep
     #: WEB_SEARCH_MAX_RESULTS). Search results are most of a verify prompt.
     verify_search_max_results: int = field(
-        default_factory=lambda: _env_i("USCRAPE_VERIFY_SEARCH_MAX_RESULTS", 4)
+        default_factory=lambda: _env_i("USCRAPE_VERIFY_SEARCH_MAX_RESULTS", 8)
     )
     #: Searches a search-grounded verify call may make. OpenRouter's web_search tool
     #: otherwise lets the model search up to 30 times per request at ~$0.007 per
     #: search (backtest batch 2: 2-14 searches, 8-50 results, $0.0178 per verify call).
     verify_search_max_uses: int = field(
         default_factory=lambda: _env_i("USCRAPE_VERIFY_SEARCH_MAX_USES", 1)
+    )
+    #: Results across all searches of one verify call. Exa bills ~$0.007 per search for
+    #: up to 10 results, so 8 costs the same search fee as 4; only prompt tokens grow.
+    verify_search_max_total_results: int = field(
+        default_factory=lambda: _env_i("USCRAPE_VERIFY_SEARCH_MAX_TOTAL_RESULTS", 8)
     )
     #: A fetched page with fewer words than this is "unreadable" for page-grounded
     #: verification (a JS shell, a cookie wall) and falls back to search grounding.

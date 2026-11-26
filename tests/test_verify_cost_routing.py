@@ -289,7 +289,7 @@ def test_check_chain_is_env_driven(monkeypatch):
     d = Settings()
     assert d.check_models == ["deepseek/deepseek-v4.1-flash", "google/gemma-4-31b-it"]
     assert d.check_reasoning() == {"enabled": False}
-    assert d.verify_search_max_results == 4
+    assert d.verify_search_max_results == 8  # batch-2 review: one search of up to 8 results
     assert not hasattr(d, "chain_for")
 
 
@@ -383,7 +383,8 @@ async def test_numeric_finding_gets_three_search_grounded_votes(tmp_path, monkey
     assert len(calls) == 3
     for c in calls:
         assert c["tools"][0]["type"] == "openrouter:web_search"
-        assert c["tools"][0]["parameters"]["max_results"] == 4
+        # batch-2 review: one search of up to 8 results (Exa bills $0.007 per search up to 10 results)
+        assert c["tools"][0]["parameters"]["max_results"] == 8
         assert c["model"] == CHECK[0]
     assert result.findings[0]["_verdict"] == "supported"
     assert result.findings[0]["_verdict_votes"] == "3/3"
@@ -401,7 +402,7 @@ async def test_unreadable_page_falls_back_to_search_grounding(tmp_path, monkeypa
     )
     result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher(pages={}))
     (call,) = wire.verify_calls()
-    assert call["tools"][0]["parameters"]["max_results"] == 4
+    assert call["tools"][0]["parameters"]["max_results"] == 8
     assert result.findings[0]["_verify_mode"] == "search"
     assert result.findings[0]["_verdict"] == "supported"
 
@@ -552,6 +553,11 @@ async def test_legacy_search_mode_is_unchanged(tmp_path, monkeypatch):
     for c in calls:
         assert c["model"] == RESEARCH[0] and c["max_tokens"] == 2000 and "reasoning" not in c
         assert c["tools"][0]["parameters"]["max_results"] == config_mod.settings.search_max_results
+        # batch-2 controls are opt-in: no search-count cap on a legacy vote
+        assert "max_uses" not in c["tools"][0]["parameters"]
+        assert "max_total_results" not in c["tools"][0]["parameters"]
+    (unit,) = wire.research_calls()
+    assert "reasoning" not in unit and "max_uses" not in unit["tools"][0]["parameters"]
     by_key = {f["evidence_key"]: f for f in result.findings}
     assert by_key["k1"]["_verdict"] == "supported"
     assert by_key["k2"]["_verdict"] == "refuted" and by_key["k2"]["_verify_calls"] == 3
@@ -816,7 +822,7 @@ async def test_a_failed_page_fetch_falls_back_to_search_grounding(tmp_path, monk
     )
     result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, Broken())
     (call,) = wire.verify_calls()
-    assert call["tools"][0]["parameters"]["max_results"] == 4
+    assert call["tools"][0]["parameters"]["max_results"] == 8
     assert result.findings[0]["_verdict"] == "supported"
     assert result.findings[0]["_verify_mode"] == "search"
 

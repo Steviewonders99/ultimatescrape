@@ -311,7 +311,12 @@ class Swarm:
                         max_tokens=dimension.max_tokens,
                         temperature=dimension.temperature,
                         label=key,
-                        **({"reasoning": spec.unit_reasoning} if spec.unit_reasoning else {}),
+                        # batch-2 controls, opt-in: reasoning and the truncation re-ask
+                        **(
+                            {"reasoning": spec.unit_reasoning, "truncation_retries": 1}
+                            if spec.unit_reasoning
+                            else {}
+                        ),
                     )
                     payload = coerce_dict(data, context=key)
                     payload["_meta"] = {
@@ -526,6 +531,10 @@ class Swarm:
             # One search per vote: max_results alone is per search, and the model
             # otherwise searches several times per call, each one billed.
             "search_max_uses": settings.verify_search_max_uses if grounded else None,
+            "search_max_total_results": (
+                settings.verify_search_max_total_results if grounded else None
+            ),
+            "truncation_retries": 1,
         }
 
     async def _cast(self, sem: asyncio.Semaphore, prompt: str, spec: SwarmSpec, grounded: bool):

@@ -28,8 +28,7 @@ import httpx
 
 from ..config import settings
 from .budget import BudgetExceeded, Ledger
-from .json_util import _FENCE as _FENCE_RX
-from .json_util import JsonRecoveryError, parse_json_loose
+from .json_util import JsonRecoveryError, parse_json_loose, strip_fences
 
 log = logging.getLogger("uscrape.llm")
 
@@ -54,12 +53,15 @@ class Completion:
     finish_reason: str | None = None
     citations: list[dict] | None = None
     used_reasoning_fallback: bool = False
+    #: The max_tokens of the request that produced this answer (after any empty-retry doubling).
+    max_tokens: int | None = None
 
 
 def web_search_tool(
     max_results: int | None = None,
     context_size: str | None = None,
     max_uses: int | None = None,
+    max_total_results: int | None = None,
 ) -> dict:
     """OpenRouter's server-side web search tool.
 
@@ -69,7 +71,8 @@ def web_search_tool(
 
     ``max_results`` is per search; the model may search many times in one request
     (default budget 30) and each search is billed. ``max_uses`` caps the number of
-    searches and sets ``max_total_results`` to ``max_uses * max_results``.
+    searches, ``max_total_results`` the results across them (default
+    ``max_uses * max_results``). Both are sent only when ``max_uses`` is set.
     """
     per = max_results or settings.search_max_results
     params: dict[str, Any] = {
@@ -78,13 +81,13 @@ def web_search_tool(
     }
     if max_uses:
         params["max_uses"] = max_uses
-        params["max_total_results"] = max_uses * per
+        params["max_total_results"] = max_total_results or max_uses * per
     return {"type": "openrouter:web_search", "parameters": params}
 
 
 def _truncated(comp: Completion) -> bool:
     """The answer was cut off: no strictly valid JSON and either finish_reason length or an open document."""
-    text = _FENCE_RX.sub("", (comp.text or "").strip())
+    text = strip_fences(comp.text)
     try:
         json.loads(text)
         return False
@@ -212,6 +215,7 @@ class KimiClient:
         search_max_results: int | None = None,
         empty_retry: bool | None = None,
         search_max_uses: int | None = None,
+        search_max_total_results: int | None = None,
     ) -> Completion:
         """One chat completion, walking the model chain until something works.
 
@@ -248,6 +252,7 @@ class KimiClient:
                             reasoning=reasoning,
                             search_max_results=search_max_results,
                             search_max_uses=search_max_uses,
+                            search_max_total_results=search_max_total_results,
                             salvage=empty_retry,
                         )
                     except BudgetExceeded:
@@ -306,7 +311,8 @@ class KimiClient:
         search_max_results: int | None = None,
         empty_retry: bool | None = None,
         search_max_uses: int | None = None,
-        truncation_retries: int = 1,
+        search_max_total_results: int | None = None,
+        truncation_retries: int = 0,
     ) -> tuple[Any, Completion]:
         """Completion whose output is parsed as JSON, with a repair round-trip.
 
@@ -317,8 +323,9 @@ class KimiClient:
         A TRUNCATED answer (finish_reason ``length`` with no strictly valid document,
         or an unterminated string / unclosed bracket) is never repaired: a repair can
         only return what was written before the cut, so findings after it are lost
-        silently. It is re-asked up to ``truncation_retries`` times at double the
-        budget; still truncated, it raises :class:`JsonRecoveryError`.
+        silently. Opt-in (``truncation_retries``, default 0 = the legacy repair): it
+        is re-asked up to that many times at double the budget the call reached
+        (capped at 60,000); still truncated, it raises :class:`JsonRecoveryError`.
         """
         budget = max_tokens
         for attempt in range(truncation_retries + 1):
@@ -335,15 +342,17 @@ class KimiClient:
                 search_max_results=search_max_results,
                 empty_retry=empty_retry,
                 search_max_uses=search_max_uses,
+                search_max_total_results=search_max_total_results,
             )
-            if not _truncated(comp):
-                break
+            if truncation_retries <= 0 or not _truncated(comp):
+                break  # legacy (opt-out): a truncated answer goes to the repair below, as before
             if attempt >= truncation_retries:
                 raise JsonRecoveryError(
                     f"[{label}] JSON answer truncated (finish={comp.finish_reason}) at "
                     f"max_tokens={budget} after {attempt + 1} call(s); not repaired"
                 )
-            budget = min(budget * 2, 60_000)
+            # double what the call actually reached (complete() may already have doubled it)
+            budget = min(max(budget, comp.max_tokens or 0) * 2, 60_000)
             log.warning(
                 "[%s] JSON answer truncated (finish=%s); re-asking at max_tokens=%d",
                 label,
@@ -387,6 +396,7 @@ class KimiClient:
         search_max_results: int | None = None,
         salvage: bool = True,
         search_max_uses: int | None = None,
+        search_max_total_results: int | None = None,
     ) -> Completion:
         payload: dict[str, Any] = {
             "model": model,
@@ -410,7 +420,11 @@ class KimiClient:
                     "does not support server-side web search; use OpenRouter"
                 )
             payload["tools"] = [
-                web_search_tool(max_results=search_max_results, max_uses=search_max_uses)
+                web_search_tool(
+                    max_results=search_max_results,
+                    max_uses=search_max_uses,
+                    max_total_results=search_max_total_results,
+                )
             ]
 
         # One ledger entry per request that leaves the process, whatever happens
@@ -498,6 +512,7 @@ class KimiClient:
             finish_reason=finish,
             citations=msg.get("annotations") or data.get("citations"),
             used_reasoning_fallback=used_reasoning,
+            max_tokens=max_tokens,
         )
 
     def _log_call(self, entry: dict, **fields: Any) -> None:
