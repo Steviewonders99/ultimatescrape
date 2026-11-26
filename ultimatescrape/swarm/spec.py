@@ -119,6 +119,11 @@ class SwarmSpec:
     #: reasoning off, USCRAPE_CHECK_MAX_TOKENS and USCRAPE_VERIFY_SEARCH_MAX_RESULTS.
     #: None: the legacy chain (the client's models, 2000 tokens, WEB_SEARCH_MAX_RESULTS).
     verifier_models: tuple[str, ...] | None = None
+    #: OpenRouter ``reasoning`` setting sent with every research-unit call (and its JSON
+    #: repair), e.g. {"effort": "low"}. None: the model's default (legacy). Backtest
+    #: batch 2: kimi spent 8-15K reasoning tokens per unit and its 8K answers came back
+    #: empty or cut mid-JSON.
+    unit_reasoning: dict | None = None
     #: Advisory cap per unit (asked of the agent); findings past it are flagged
     #: ``_over_cap`` and still verified, never dropped.
     max_findings_per_unit: int = 0
@@ -192,6 +197,7 @@ class SwarmSpec:
             "stop_official_fields": dict(self.stop_official_fields),
             "research_rounds": self.research_rounds,
             "verifier_models": list(self.verifier_models) if self.verifier_models else None,
+            "unit_reasoning": dict(self.unit_reasoning) if self.unit_reasoning else None,
             "round_units": sorted(self.round_units) if self.round_units is not None else None,
             "planned_units": [self.unit_key(t, d) for t, d in units],
             "work_units": len(units),
@@ -242,6 +248,7 @@ class SwarmSpec:
             verifier_context=data.get("verifier_context"),
             skip_dead_urls=data.get("skip_dead_urls", False),
             verifier_models=tuple(data["verifier_models"]) if data.get("verifier_models") else None,
+            unit_reasoning=dict(data["unit_reasoning"]) if data.get("unit_reasoning") else None,
             round_units=(
                 frozenset(data["round_units"]) if data.get("round_units") is not None else None
             ),

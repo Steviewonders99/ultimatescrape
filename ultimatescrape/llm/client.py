@@ -19,6 +19,7 @@ repositories. Each had one or two of these behaviours; none had all of them:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -27,7 +28,8 @@ import httpx
 
 from ..config import settings
 from .budget import BudgetExceeded, Ledger
-from .json_util import parse_json_loose
+from .json_util import _FENCE as _FENCE_RX
+from .json_util import JsonRecoveryError, parse_json_loose
 
 log = logging.getLogger("uscrape.llm")
 
@@ -54,20 +56,61 @@ class Completion:
     used_reasoning_fallback: bool = False
 
 
-def web_search_tool(max_results: int | None = None, context_size: str | None = None) -> dict:
+def web_search_tool(
+    max_results: int | None = None,
+    context_size: str | None = None,
+    max_uses: int | None = None,
+) -> dict:
     """OpenRouter's server-side web search tool.
 
     OpenRouter runs the search itself and folds the results into the prompt, so
     there is no client-side tool loop to write. The tool type must be exactly
     ``openrouter:web_search``.
+
+    ``max_results`` is per search; the model may search many times in one request
+    (default budget 30) and each search is billed. ``max_uses`` caps the number of
+    searches and sets ``max_total_results`` to ``max_uses * max_results``.
     """
-    return {
-        "type": "openrouter:web_search",
-        "parameters": {
-            "max_results": max_results or settings.search_max_results,
-            "search_context_size": context_size or settings.search_context_size,
-        },
+    per = max_results or settings.search_max_results
+    params: dict[str, Any] = {
+        "max_results": per,
+        "search_context_size": context_size or settings.search_context_size,
     }
+    if max_uses:
+        params["max_uses"] = max_uses
+        params["max_total_results"] = max_uses * per
+    return {"type": "openrouter:web_search", "parameters": params}
+
+
+def _truncated(comp: Completion) -> bool:
+    """The answer was cut off: no strictly valid JSON and either finish_reason length or an open document."""
+    text = _FENCE_RX.sub("", (comp.text or "").strip())
+    try:
+        json.loads(text)
+        return False
+    except (json.JSONDecodeError, ValueError):
+        pass
+    return comp.finish_reason == "length" or looks_truncated(text)
+
+
+def looks_truncated(text: str) -> bool:
+    """A JSON answer cut off mid-document: an unterminated string, or more openers than closers."""
+    depth, in_str, esc = 0, False, False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+    return in_str or depth > 0
 
 
 class KimiClient:
@@ -168,6 +211,7 @@ class KimiClient:
         reasoning: dict | None = None,
         search_max_results: int | None = None,
         empty_retry: bool | None = None,
+        search_max_uses: int | None = None,
     ) -> Completion:
         """One chat completion, walking the model chain until something works.
 
@@ -203,6 +247,7 @@ class KimiClient:
                             label=label,
                             reasoning=reasoning,
                             search_max_results=search_max_results,
+                            search_max_uses=search_max_uses,
                             salvage=empty_retry,
                         )
                     except BudgetExceeded:
@@ -221,8 +266,7 @@ class KimiClient:
                         # fix; demoting the model is not.
                         budget = min(budget * 2, 60_000)
                         log.warning(
-                            "[%s] %s returned empty content (finish=%s); retrying at "
-                            "max_tokens=%d",
+                            "[%s] %s returned empty content (finish=%s); retrying at max_tokens=%d",
                             label,
                             model,
                             exc.finish_reason,
@@ -261,26 +305,51 @@ class KimiClient:
         reasoning: dict | None = None,
         search_max_results: int | None = None,
         empty_retry: bool | None = None,
+        search_max_uses: int | None = None,
+        truncation_retries: int = 1,
     ) -> tuple[Any, Completion]:
         """Completion whose output is parsed as JSON, with a repair round-trip.
 
         On an unparseable response the model is shown its own broken output and
         asked for JSON only. That recovers the common "prefixed a sentence"
         failure without burning a whole fresh research call.
+
+        A TRUNCATED answer (finish_reason ``length`` with no strictly valid document,
+        or an unterminated string / unclosed bracket) is never repaired: a repair can
+        only return what was written before the cut, so findings after it are lost
+        silently. It is re-asked up to ``truncation_retries`` times at double the
+        budget; still truncated, it raises :class:`JsonRecoveryError`.
         """
-        comp = await self.complete(
-            prompt,
-            system=system,
-            grounded=grounded,
-            json_mode=True,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            label=label,
-            models=models,
-            reasoning=reasoning,
-            search_max_results=search_max_results,
-            empty_retry=empty_retry,
-        )
+        budget = max_tokens
+        for attempt in range(truncation_retries + 1):
+            comp = await self.complete(
+                prompt,
+                system=system,
+                grounded=grounded,
+                json_mode=True,
+                max_tokens=budget,
+                temperature=temperature,
+                label=label,
+                models=models,
+                reasoning=reasoning,
+                search_max_results=search_max_results,
+                empty_retry=empty_retry,
+                search_max_uses=search_max_uses,
+            )
+            if not _truncated(comp):
+                break
+            if attempt >= truncation_retries:
+                raise JsonRecoveryError(
+                    f"[{label}] JSON answer truncated (finish={comp.finish_reason}) at "
+                    f"max_tokens={budget} after {attempt + 1} call(s); not repaired"
+                )
+            budget = min(budget * 2, 60_000)
+            log.warning(
+                "[%s] JSON answer truncated (finish=%s); re-asking at max_tokens=%d",
+                label,
+                comp.finish_reason,
+                budget,
+            )
         try:
             return parse_json_loose(comp.text), comp
         except Exception as exc:
@@ -292,7 +361,7 @@ class KimiClient:
                 "could not be parsed. Return the corrected JSON and nothing else — "
                 "no prose, no code fences.\n\n" + comp.text[:20_000],
                 json_mode=True,
-                max_tokens=max_tokens,
+                max_tokens=budget,
                 temperature=0.0,
                 label=f"{label}:repair",
                 # The repair runs on the parent's chain: a check-routed call repairs
@@ -317,6 +386,7 @@ class KimiClient:
         reasoning: dict | None = None,
         search_max_results: int | None = None,
         salvage: bool = True,
+        search_max_uses: int | None = None,
     ) -> Completion:
         payload: dict[str, Any] = {
             "model": model,
@@ -339,7 +409,9 @@ class KimiClient:
                     f"[{label}] grounded call requested but base_url {self.base_url} "
                     "does not support server-side web search; use OpenRouter"
                 )
-            payload["tools"] = [web_search_tool(max_results=search_max_results)]
+            payload["tools"] = [
+                web_search_tool(max_results=search_max_results, max_uses=search_max_uses)
+            ]
 
         # One ledger entry per request that leaves the process, whatever happens
         # to it: retries, HTTP errors, timeouts and empty answers included. The

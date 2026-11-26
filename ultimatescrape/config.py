@@ -161,6 +161,12 @@ class Settings:
     verify_search_max_results: int = field(
         default_factory=lambda: _env_i("USCRAPE_VERIFY_SEARCH_MAX_RESULTS", 4)
     )
+    #: Searches a search-grounded verify call may make. OpenRouter's web_search tool
+    #: otherwise lets the model search up to 30 times per request at ~$0.007 per
+    #: search (backtest batch 2: 2-14 searches, 8-50 results, $0.0178 per verify call).
+    verify_search_max_uses: int = field(
+        default_factory=lambda: _env_i("USCRAPE_VERIFY_SEARCH_MAX_USES", 1)
+    )
     #: A fetched page with fewer words than this is "unreadable" for page-grounded
     #: verification (a JS shell, a cookie wall) and falls back to search grounding.
     verify_page_min_words: int = field(
