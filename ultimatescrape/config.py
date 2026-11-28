@@ -144,6 +144,12 @@ class Settings:
     agent_timeout_s: float = field(default_factory=lambda: _env_f("USCRAPE_AGENT_TIMEOUT_S", 300))
     run_deadline_s: float = field(default_factory=lambda: _env_f("USCRAPE_RUN_DEADLINE_S", 3600))
     fetch_timeout_s: float = field(default_factory=lambda: _env_f("USCRAPE_FETCH_TIMEOUT_S", 20))
+    # A liveness check that timed out, failed at the network level or got a 5xx is checked once more after
+    # this backoff (plus up to the same again in jitter); 0 retries turns the second check off.
+    url_check_retries: int = field(default_factory=lambda: _env_i("USCRAPE_URL_CHECK_RETRIES", 1))
+    url_check_backoff_s: float = field(
+        default_factory=lambda: _env_f("USCRAPE_URL_CHECK_BACKOFF_S", 2.0)
+    )
     max_response_bytes: int = field(
         default_factory=lambda: _env_i("USCRAPE_MAX_RESPONSE_BYTES", 5_000_000)
     )

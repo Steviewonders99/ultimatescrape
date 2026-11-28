@@ -43,11 +43,21 @@ log = logging.getLogger("uscrape.swarm")
 ProgressFn = Callable[[str, dict], None]
 
 
+#: The liveness labels that say a page is gone. Nothing else refutes a finding without a vote.
+_DEAD_LABELS = frozenset({"dead_404", "dead_410", "invalid"})
+
+
 def _is_dead(status: object) -> bool:
-    """A URL that does not resolve: dead_<code>, a timeout or connect failure, or an invalid URL.
-    blocked_401/403/429 is not dead (the page may exist; this client may not read it)."""
+    """A URL that does not resolve: 404, 410 or an invalid URL. A timeout, a network error or a 5xx is
+    ``unchecked`` (see ``_is_unchecked``), and blocked_401/403/429 is not dead either: the page may exist."""
+    return str(status or "") in _DEAD_LABELS
+
+
+def _is_unchecked(status: object) -> bool:
+    """A liveness answer that says nothing about the page: ``unchecked_*`` and, read from an older run store,
+    ``dead_timeout``, ``dead_connect`` or any ``dead_<code>`` other than 404/410. Verified through search."""
     text = str(status or "")
-    return text.startswith("dead") or text == "invalid"
+    return text.startswith("unchecked") or (text.startswith("dead") and text not in _DEAD_LABELS)
 
 
 @dataclass
@@ -95,6 +105,7 @@ class Swarm:
         self.progress = progress or (lambda event, data: None)
         self._pages: dict[str, str | None] = {}
         self._page_stats: dict[str, int] = {}
+        self._url_counts: dict[str, int] = {}
         self._verifier_failures = 0
 
     async def __aenter__(self) -> Swarm:
@@ -231,6 +242,20 @@ class Swarm:
             "urls_dead": sum(1 for f in merged if _is_dead(f.get("_url_status"))),
             "urls_blocked": sum(
                 1 for f in merged if str(f.get("_url_status", "")).startswith("blocked")
+            ),
+            # timeout / network / 5xx after one retry: verified through search, never refuted for it
+            "urls_unchecked": sum(1 for f in merged if _is_unchecked(f.get("_url_status"))),
+            "urls_retried": self._url_counts.get("retried", 0),
+            "urls_recovered_on_retry": self._url_counts.get("recovered", 0),
+            "unchecked_search_verified": sum(
+                1
+                for f in merged
+                if _is_unchecked(f.get("_url_status")) and f.get("_verify_mode") == "search"
+            ),
+            "unchecked_supported": sum(
+                1
+                for f in merged
+                if _is_unchecked(f.get("_url_status")) and f.get("_verdict") == "supported"
             ),
             "findings_over_cap": sum(1 for f in merged if f.get("_over_cap")),
             "verify_calls": sum(int(f.get("_verify_calls") or 0) for f in merged),
@@ -447,6 +472,9 @@ class Swarm:
         log.info("validating %d claimed URLs", len(urls))
         statuses = await self.fetcher.check_urls(sorted(urls))
         dead = sum(1 for s in statuses.values() if _is_dead(s))
+        for name, n in (getattr(self.fetcher, "url_check_counts", None) or {}).items():
+            if name in ("retried", "recovered"):
+                self._url_counts[name] = self._url_counts.get(name, 0) + int(n or 0)
 
         for finding in findings:
             per_field = {}
@@ -461,8 +489,12 @@ class Swarm:
                 )
                 finding["_url_status"] = primary
 
-        log.info("URL validation: %d of %d unreachable", dead, len(urls))
-        self.progress("urls", {"checked": len(urls), "dead": dead})
+        unchecked = sum(1 for s in statuses.values() if _is_unchecked(s))
+        log.info(
+            "URL validation: %d of %d dead, %d unchecked (search verifies them)",
+            dead, len(urls), unchecked,
+        )
+        self.progress("urls", {"checked": len(urls), "dead": dead, "unchecked": unchecked})
 
     # ── stage 5: adversarial verification ─────────────────────────────────────
 
@@ -740,10 +772,13 @@ class Swarm:
         """
         sem = asyncio.Semaphore(settings.llm_concurrency)
         urls = [u for f in findings if (u := self._primary_url(spec, f))]
-        # A blocked URL (401/403/429 at the liveness check) cannot be fetched either:
+        # A blocked URL (401/403/429 at the liveness check) cannot be fetched either, and an
+        # unchecked one (timeout, network error or 5xx, twice) is not fetched a third time:
         # it is unreadable, so its claim is verified through search, never refuted for it.
         for f in findings:
-            if str(f.get("_url_status", "")).startswith("blocked") and (u := self._primary_url(spec, f)):
+            status = str(f.get("_url_status", ""))
+            unreadable = status.startswith("blocked") or _is_unchecked(status)
+            if unreadable and (u := self._primary_url(spec, f)):
                 self._pages.setdefault(u, None)
         await self._fetch_pages(urls)
         log.info(

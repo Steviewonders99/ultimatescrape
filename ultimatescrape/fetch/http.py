@@ -36,6 +36,14 @@ log = logging.getLogger("uscrape.fetch")
 _RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 #: Liveness answers that mean "this client may not read it", not "it is gone".
 _BLOCKED_STATUS = {401, 403, 429}
+#: The only liveness answers that say a page is gone (with an invalid URL). A timeout, a network error (DNS,
+#: refused or reset connection), a 5xx or any other 4xx is ``unchecked``: retried once, then verified through
+#: search. Big batch P5/P6 (28 Nov 2026) lost 149 of 247 and 72 of 164 findings to timeouts read as dead.
+_DEAD_STATUS = {404, 410}
+
+
+async def _backoff(seconds: float) -> None:
+    await asyncio.sleep(seconds)
 _HTML_TYPES = ("text/html", "application/xhtml", "application/xml", "text/xml")
 _TEXTUAL = _HTML_TYPES + ("text/plain", "application/json", "text/markdown")
 
@@ -89,6 +97,8 @@ class Fetcher:
         self._sem = asyncio.Semaphore(concurrency or settings.fetch_concurrency)
         self._gate = gate or HostGate()
         self._robots = RobotsCache()
+        #: The last ``check_urls`` call's counts: checked, retried, recovered, unchecked.
+        self.url_check_counts: dict[str, int] = {}
         self._client = httpx.AsyncClient(
             timeout=httpx.Timeout(settings.fetch_timeout_s, connect=10.0),
             follow_redirects=True,
@@ -266,13 +276,17 @@ class Fetcher:
         the vendor swarm found that LLM-reported URLs are wrong often enough that
         an unvalidated list poisons the output. GET rather than HEAD, because
         WAFs commonly block HEAD.
+
+        Labels: ``ok``, ``redirect_ok``, ``blocked_<401|403|429>``, ``dead_<404|410>``, ``invalid``, and
+        ``unchecked_<timeout|network|code>`` for an answer that says nothing about whether the page exists.
+        An unchecked URL is checked once more after a backoff (without the Range header). The counts of this
+        call are left in ``url_check_counts`` (checked, retried, recovered, unchecked).
         """
-        async def one(url: str) -> tuple[str, str]:
+        async def one(url: str, ranged: bool = True) -> tuple[str, str]:
+            headers = {"Range": "bytes=0-2048"} if ranged else None
             try:
                 async with self._gate.slot(url):
-                    resp = await self._client.get(
-                        url, timeout=12.0, headers={"Range": "bytes=0-2048"}
-                    )
+                    resp = await self._client.get(url, timeout=12.0, headers=headers)
                 if resp.status_code < 300:
                     return url, "ok"
                 if resp.status_code < 400:
@@ -281,16 +295,41 @@ class Fetcher:
                     # Auth walls, bot blocks and rate limits say nothing about whether the
                     # page exists (census.gov answers bots with 403): blocked, not dead.
                     return url, f"blocked_{resp.status_code}"
-                return url, f"dead_{resp.status_code}"
+                if resp.status_code in _DEAD_STATUS:
+                    return url, f"dead_{resp.status_code}"
+                return url, f"unchecked_{resp.status_code}"
             except httpx.TimeoutException:
-                return url, "dead_timeout"
+                return url, "unchecked_timeout"
+            except (httpx.InvalidURL, httpx.UnsupportedProtocol):
+                return url, "invalid"
             except httpx.TransportError:
-                return url, "dead_connect"
+                return url, "unchecked_network"
             except Exception:  # noqa: BLE001
                 return url, "invalid"
 
-        pairs = await asyncio.gather(*(one(u) for u in dict.fromkeys(urls)))
-        return dict(pairs)
+        todo = list(dict.fromkeys(urls))
+        statuses = dict(await asyncio.gather(*(one(u) for u in todo)))
+        again = [u for u in todo if statuses[u].startswith("unchecked")]
+        retries = max(0, int(getattr(settings, "url_check_retries", 1)))
+        if again and retries:
+            base = float(getattr(settings, "url_check_backoff_s", 2.0))
+            await _backoff(base + random.random() * base)
+            statuses.update(await asyncio.gather(*(one(u, ranged=False) for u in again)))
+        else:
+            again = []
+        recovered = sum(1 for u in again if not statuses[u].startswith("unchecked"))
+        self.url_check_counts = {
+            "checked": len(todo),
+            "retried": len(again),
+            "recovered": recovered,
+            "unchecked": sum(1 for s in statuses.values() if s.startswith("unchecked")),
+        }
+        if again:
+            log.info(
+                "[check] %d of %d URLs unchecked (timeout, network or %s); retried, %d recovered",
+                len(again), len(todo), "5xx", recovered,
+            )
+        return statuses
 
 
 class _Retryable(Exception):
