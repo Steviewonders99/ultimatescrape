@@ -60,6 +60,48 @@ def _is_unchecked(status: object) -> bool:
     return text.startswith("unchecked") or (text.startswith("dead") and text not in _DEAD_LABELS)
 
 
+def _norm_url(url: object) -> str:
+    text = str(url or "").strip()
+    if not text.lower().startswith(("http://", "https://")):
+        return ""
+    return text.split("#", 1)[0].rstrip("/").lower()
+
+
+def _citation_urls(citations: object) -> list[str] | None:
+    """URLs of OpenRouter ``url_citation`` annotations (or plain citation URLs); None when the response
+    carried no citation data at all (the provider does not report them)."""
+    if not citations:
+        return None
+    out = []
+    for c in citations if isinstance(citations, list) else []:
+        if isinstance(c, str):
+            out.append(_norm_url(c))
+        elif isinstance(c, dict):
+            inner = c.get("url_citation") if isinstance(c.get("url_citation"), dict) else c
+            out.append(_norm_url(inner.get("url")))
+    return [u for u in out if u] or None
+
+
+def _source_url(vote: dict | None, finding_url: str | None, unreachable: bool) -> str | None:
+    """The URL a search-grounded supporting vote quoted, or None when it names none it can stand on.
+
+    A vote must name an http(s) ``source_url``. When the search reported its citations, the URL must be one
+    of them. When it did not, a vote may not stand on the finding's own URL if that URL was unreachable at
+    the liveness check (an invented URL on a dead domain is never "confirmed" by a model saying so)."""
+    if not vote:
+        return None
+    raw = str(vote.get("source_url") or vote.get("url") or "").strip()
+    url = _norm_url(raw)
+    if not url:
+        return None
+    cited = vote.get("_cited")
+    if cited is not None:
+        return raw if url in cited else None
+    if unreachable and url == _norm_url(finding_url):
+        return None
+    return raw
+
+
 @dataclass
 class SwarmResult:
     run_id: str
@@ -572,7 +614,7 @@ class Swarm:
     async def _cast(self, sem: asyncio.Semaphore, prompt: str, spec: SwarmSpec, grounded: bool):
         async with sem:
             try:
-                data, _ = await self.llm.complete_json(
+                data, completion = await self.llm.complete_json(
                     prompt,
                     system=prompts.VERIFIER_SYSTEM,
                     grounded=grounded,
@@ -580,7 +622,11 @@ class Swarm:
                     label="verify",
                     **self._vote_kwargs(spec, grounded),
                 )
-                return coerce_dict(data, context="verdict")
+                vote = coerce_dict(data, context="verdict")
+                if grounded and isinstance(vote, dict):
+                    # The pages the search actually returned: a quoted source_url must be one of them.
+                    vote["_cited"] = _citation_urls(getattr(completion, "citations", None))
+                return vote
             except BudgetExceeded:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -613,6 +659,23 @@ class Swarm:
             problems = [p for v in live for p in (v.get("problems") or [])]
             if problems:
                 finding["_problems"] = problems[:6]
+            url = self._primary_url(spec, finding)
+            sourced = [
+                src
+                for v in live
+                if v.get("supported")
+                and str(v.get("quote") or "").strip()
+                and (src := _source_url(v, url, True))
+            ]
+            if sourced:
+                finding["_verified_url"] = sourced[0]
+            if _is_unchecked(finding.get("_url_status")) and finding["_verdict"] == "supported" and not sourced:
+                # No quote is needed in legacy mode, but an unreachable URL needs one vote that quotes a
+                # page and names it; otherwise the finding stays unchecked.
+                finding["_verdict"] = "unverified"
+                finding.setdefault("_problems", []).insert(
+                    0, f"primary URL unchecked ({finding['_url_status']}); no vote quoted and named a source"
+                )
             # A URL that does not resolve overrides any amount of model agreement.
             if _is_dead(finding.get("_url_status")):
                 finding["_verdict"] = "refuted"
@@ -649,16 +712,25 @@ class Swarm:
     # ── page-mode verification: one finding ───────────────────────────────────
 
     @staticmethod
-    def _support(v: dict | None, page: str | None, mode: str) -> tuple[bool, bool]:
+    def _support(
+        v: dict | None,
+        page: str | None,
+        mode: str,
+        url: str | None = None,
+        unreachable: bool = False,
+    ) -> tuple[bool, bool]:
         """(counts as support, quote found on the fetched page). A supporting vote must
-        quote; in page mode the quote must be on the page."""
+        quote; in page mode the quote must be on the page; in search mode the vote must
+        name the URL it quoted (``_source_url``)."""
         if not v or not v.get("supported"):
             return False, False
         quote = str(v.get("quote") or "").strip()
         if not quote:
             return False, False
         on_page = page is not None and check.quote_in_page(quote, page)
-        return (on_page if mode == "page" else True), on_page
+        if mode == "page":
+            return on_page, on_page
+        return _source_url(v, url, unreachable) is not None, on_page
 
     @classmethod
     def _contested(cls, v: dict | None, page: str | None, mode: str) -> bool:
@@ -743,19 +815,29 @@ class Swarm:
             out["_verdict"] = "unverified"
             return out
         need = len(votes) // 2 + 1
-        judged = [(v, *self._support(v, page, mode)) for v in live]
+        unreachable = _is_unchecked(finding.get("_url_status")) or _is_dead(finding.get("_url_status"))
+        judged = [(v, *self._support(v, page, mode, url, unreachable)) for v in live]
         supporting = sum(1 for _, ok, _ in judged if ok)
         out["_verdict"] = "supported" if supporting >= need else "refuted"
         out["_verdict_votes"] = f"{supporting}/{len(live)}"
-        quotes = [(str(v.get("quote")).strip(), on) for v, ok, on in judged if ok]
+        if mode == "search" and supporting < need:
+            quoted = sum(1 for v in live if v.get("supported") and str(v.get("quote") or "").strip())
+            if quoted >= need:
+                # The votes agree and quote, but name no source we can cite: not supported, not refuted.
+                out["_verdict"] = "unverified"
+                out.setdefault("_problems", []).append(
+                    "search support named no source URL it quoted; left unchecked"
+                )
+        quotes = [(str(v.get("quote")).strip(), on, v) for v, ok, on in judged if ok]
         if quotes:
             best = next((q for q in quotes if q[1]), quotes[0])
-            out["_quote"], out["_quote_checked"] = best
+            out["_quote"], out["_quote_checked"] = best[0], best[1]
+            out["_verified_url"] = url if mode == "page" else _source_url(best[2], url, unreachable)
         else:
             out["_quote_checked"] = False
         problems = [p for v in live for p in (v.get("problems") or [])]
         if problems:
-            out["_problems"] = problems[:6]
+            out["_problems"] = (out.get("_problems") or []) + problems[:6]
         return out
 
     async def _verify_checked(self, spec: SwarmSpec, findings: list[dict]) -> None:

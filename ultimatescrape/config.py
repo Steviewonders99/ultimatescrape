@@ -55,6 +55,16 @@ def _env_f(name: str, default: float) -> float:
         return default
 
 
+def _env_b(name: str, default: bool) -> bool:
+    """A boolean env var: false/0/off/no (any case) is False, true/1/on/yes is True, else the default."""
+    text = os.getenv(name, "").strip().lower()
+    if text in ("0", "false", "off", "no"):
+        return False
+    if text in ("1", "true", "on", "yes"):
+        return True
+    return default
+
+
 def _env_i(name: str, default: int) -> int:
     try:
         return int(os.getenv(name, "") or default)
@@ -145,10 +155,14 @@ class Settings:
     run_deadline_s: float = field(default_factory=lambda: _env_f("USCRAPE_RUN_DEADLINE_S", 3600))
     fetch_timeout_s: float = field(default_factory=lambda: _env_f("USCRAPE_FETCH_TIMEOUT_S", 20))
     # A liveness check that timed out, failed at the network level or got a 5xx is checked once more after
-    # this backoff (plus up to the same again in jitter); 0 retries turns the second check off.
-    url_check_retries: int = field(default_factory=lambda: _env_i("USCRAPE_URL_CHECK_RETRIES", 1))
+    # this backoff (plus up to the same again in jitter). A boolean: false/0/off/no turns the second check off.
+    # The whole second pass is capped; a URL still pending then stays unchecked_timeout.
+    url_check_retries: bool = field(default_factory=lambda: _env_b("USCRAPE_URL_CHECK_RETRIES", True))
     url_check_backoff_s: float = field(
         default_factory=lambda: _env_f("USCRAPE_URL_CHECK_BACKOFF_S", 2.0)
+    )
+    url_check_retry_cap_s: float = field(
+        default_factory=lambda: _env_f("USCRAPE_URL_CHECK_RETRY_CAP_S", 60.0)
     )
     max_response_bytes: int = field(
         default_factory=lambda: _env_i("USCRAPE_MAX_RESPONSE_BYTES", 5_000_000)

@@ -66,6 +66,7 @@ Return STRICT JSON only:
   "problems": ["<specific defect: which claim, what is wrong, what the truth appears to be>"],
   "corrected": {"<field>": "<corrected value>"},
   "quote": "<verbatim sentence, copied exactly from the source, that supports the claim; empty if none>",
+  "source_url": "<the URL of the page the quote was copied from; empty if none>",
   "note": "<40 words max>"
 }
 """
@@ -92,7 +93,8 @@ Verify this finding through one specific lens: {lens}
 FINDING:
 {json.dumps(finding, indent=2, ensure_ascii=False, default=str)[:6000]}
 
-Search the web to check it. Then return the strict JSON verdict."""
+Search the web to check it. A supported verdict quotes its source verbatim and gives that source's URL in
+source_url. Then return the strict JSON verdict."""
 
 
 def compact_claim(finding: dict) -> dict:
@@ -143,7 +145,7 @@ def check_prompt(
     else:
         parts.append(
             "Search the web to check it. \"supported\" requires a verbatim quote from a "
-            "source you actually retrieved."
+            "source you actually retrieved, and that source's URL in source_url."
         )
     parts.append("Then return the strict JSON verdict.")
     return "\n".join(parts)
