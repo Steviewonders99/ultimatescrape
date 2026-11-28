@@ -947,3 +947,159 @@ async def test_the_manifest_on_disk_carries_a_ledger_summary_not_the_call_log(
     manifest = json.loads(manifest_path.read_text())
     assert "call_log" not in manifest["ledger"] and manifest["ledger"]["calls_attempted"] == 2
     assert len(result.ledger["call_log"]) == 2  # still in memory for the caller
+
+
+# ── a timeout, a network error or a 5xx is UNCHECKED, never dead (big batch P5/P6) ──
+# P5 lost 149 of 247 findings and P6 72 of 164 to `dead_timeout` -> `skipped_dead_url`. Only 404, 410 and an
+# invalid URL say a page is gone; anything else is retried once, then verified through search like a blocked URL.
+
+
+def _liveness_fetcher(monkeypatch, handler):
+    from ultimatescrape.fetch import http as http_mod
+    from ultimatescrape.fetch.http import Fetcher
+    from ultimatescrape.fetch.politeness import HostGate
+
+    sleeps: list[float] = []
+
+    async def no_backoff(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(http_mod, "_backoff", no_backoff)
+    fetcher = Fetcher(respect_robots=False, gate=HostGate(delay_s=0))
+    fetcher._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))  # never the network
+    return fetcher, sleeps
+
+
+@pytest.mark.parametrize(
+    ("failure", "label"),
+    [
+        (httpx.ReadTimeout("slow"), "unchecked_timeout"),
+        (httpx.ConnectTimeout("slow connect"), "unchecked_timeout"),
+        (httpx.ConnectError("[Errno 8] nodename nor servname provided"), "unchecked_network"),
+        (httpx.RemoteProtocolError("connection reset"), "unchecked_network"),
+        (500, "unchecked_500"),
+        (503, "unchecked_503"),
+        (521, "unchecked_521"),
+    ],
+)
+async def test_check_urls_retries_once_then_marks_timeouts_network_errors_and_5xx_unchecked(
+    monkeypatch, failure, label
+):
+    calls: list[str] = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        if isinstance(failure, Exception):
+            raise failure
+        return httpx.Response(failure)
+
+    fetcher, sleeps = _liveness_fetcher(monkeypatch, handler)
+    try:
+        url = "https://www.stats.gov.cn/x"
+        assert await fetcher.check_urls([url]) == {url: label}
+        assert len(calls) == 2 and len(sleeps) == 1 and sleeps[0] > 0  # one retry, after a backoff
+        assert fetcher.url_check_counts == {"checked": 1, "retried": 1, "recovered": 0, "unchecked": 1}
+    finally:
+        await fetcher.aclose()
+
+
+async def test_check_urls_keeps_a_url_that_answers_on_the_retry(monkeypatch):
+    calls: list[str] = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("slow")
+        return httpx.Response(200)
+
+    fetcher, _ = _liveness_fetcher(monkeypatch, handler)
+    try:
+        url = "https://www.gso.gov.vn/x"
+        assert await fetcher.check_urls([url]) == {url: "ok"}
+        assert fetcher.url_check_counts == {"checked": 1, "retried": 1, "recovered": 1, "unchecked": 0}
+    finally:
+        await fetcher.aclose()
+
+
+@pytest.mark.parametrize(("status", "label"), [(404, "dead_404"), (410, "dead_410")])
+async def test_check_urls_404_and_410_are_dead_without_a_retry(monkeypatch, status, label):
+    calls: list[str] = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        return httpx.Response(status)
+
+    fetcher, sleeps = _liveness_fetcher(monkeypatch, handler)
+    try:
+        url = "https://gone.example/x"
+        assert await fetcher.check_urls([url]) == {url: label}
+        assert len(calls) == 1 and sleeps == []
+    finally:
+        await fetcher.aclose()
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["unchecked_timeout", "unchecked_network", "unchecked_503", "dead_timeout", "dead_connect", "dead_500"],
+)
+async def test_an_unchecked_url_is_verified_through_search_and_never_forced_refuted(
+    tmp_path, monkeypatch, status
+):
+    """A timeout/network/5xx URL goes to search-grounded votes like a blocked one. The legacy labels
+    (dead_timeout, dead_connect, dead_5xx from a resumed run store) are read the same way."""
+    _settings(monkeypatch)
+    slow, gone = "https://www.stats.gov.cn/tjsj/lang", "https://gone.example/x"
+    fbd = {
+        "supply": [
+            finding("k-slow", slow, "Mandarin is spoken by most residents"),
+            finding("k-gone", gone, "A page that no longer exists"),
+        ]
+    }
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", "Mandarin is spoken"))))
+    fetcher = PageFetcher(statuses={slow: status, gone: "dead_404"}, pages={slow: PAGE_TEXT})
+    result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, fetcher)
+    by_key = {f["evidence_key"]: f for f in result.findings}
+    (call,) = wire.verify_calls()  # only the unchecked finding is verified, and through search
+    assert slow in _user(call) and call["tools"][0]["type"] == "openrouter:web_search"
+    assert slow not in fetcher.fetched  # an unchecked page is not fetched a third time
+    assert by_key["k-slow"]["_verdict"] == "supported" and by_key["k-slow"]["_verify_mode"] == "search"
+    assert by_key["k-gone"]["_verdict"] == "refuted" and by_key["k-gone"]["_verify_mode"] == "skipped_dead_url"
+    assert result.stats["urls_dead"] == 1 and result.stats["urls_unchecked"] == 1
+    assert result.stats["unchecked_search_verified"] == 1 and result.stats["unchecked_supported"] == 1
+
+
+async def test_legacy_mode_never_overrides_an_unchecked_url_to_refuted(tmp_path, monkeypatch):
+    _settings(monkeypatch)
+    slow = "https://www.dosm.gov.my/x"
+    fbd = {"supply": [finding("k1", slow, "Malay is the national language")]}
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high"))))
+    spec = spec_of(
+        findings_by_dim=fbd,
+        page_mode=False,
+        verifier_votes=3,
+        verifier_models=None,
+        skip_dead_urls=True,
+        verifier_escalate_votes=0,
+    )
+    result = await run_swarm(tmp_path, spec, wire, PageFetcher(statuses={slow: "unchecked_timeout"}))
+    assert result.findings[0]["_verdict"] == "supported"
+    assert len(wire.verify_calls()) == 3
+
+
+async def test_run_stats_carry_the_fetchers_retry_counts(tmp_path, monkeypatch):
+    _settings(monkeypatch)
+    url = "https://www.gso.gov.vn/x"
+    fbd = {"supply": [finding("k1", url, "Online panels in Ticino recruit participants")]}
+    quote = "Online panels in Ticino recruit participants through regional job boards"
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", quote))))
+    fetcher = PageFetcher(pages={url: PAGE_TEXT})
+    fetcher.url_check_counts = {"checked": 0, "retried": 0, "recovered": 0, "unchecked": 0}
+    inner = fetcher.check_urls
+
+    async def counting(urls):
+        fetcher.url_check_counts = {"checked": len(urls), "retried": 1, "recovered": 1, "unchecked": 0}
+        return await inner(urls)
+
+    fetcher.check_urls = counting
+    result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, fetcher)
+    assert result.stats["urls_retried"] == 1 and result.stats["urls_recovered_on_retry"] == 1
