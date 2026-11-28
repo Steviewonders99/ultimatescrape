@@ -92,10 +92,13 @@ def _user(payload):
     return next(m["content"] for m in payload["messages"] if m["role"] == "user")
 
 
-def ok(content, *, gen="gen-x", cost=0.001, model=None):
+def ok(content, *, gen="gen-x", cost=0.001, model=None, annotations=None):
+    message = {"content": content}
+    if annotations is not None:  # OpenRouter url_citation annotations of a web-search answer
+        message["annotations"] = [{"type": "url_citation", "url_citation": {"url": u}} for u in annotations]
     body = {
         "id": gen,
-        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+        "choices": [{"message": message, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 1000, "completion_tokens": 100, "cost": cost},
     }
     if model:
@@ -103,7 +106,13 @@ def ok(content, *, gen="gen-x", cost=0.001, model=None):
     return 200, body
 
 
-def verdict(supported=True, confidence="high", quote="", corrected=None):
+QUOTED_SOURCE = "https://source.example/quoted-page"
+
+
+def verdict(supported=True, confidence="high", quote="", corrected=None, source_url=None):
+    """A verifier verdict. A supporting vote with a quote names QUOTED_SOURCE unless told otherwise."""
+    if source_url is None:
+        source_url = QUOTED_SOURCE if supported and quote else ""
     return json.dumps(
         {
             "supported": supported,
@@ -111,6 +120,7 @@ def verdict(supported=True, confidence="high", quote="", corrected=None):
             "problems": [] if supported else ["not on the page"],
             "corrected": corrected or {},
             "quote": quote,
+            "source_url": source_url,
             "note": "",
         }
     )
@@ -1072,7 +1082,7 @@ async def test_legacy_mode_never_overrides_an_unchecked_url_to_refuted(tmp_path,
     _settings(monkeypatch)
     slow = "https://www.dosm.gov.my/x"
     fbd = {"supply": [finding("k1", slow, "Malay is the national language")]}
-    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high"))))
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", "Malay is the national language"))))
     spec = spec_of(
         findings_by_dim=fbd,
         page_mode=False,
@@ -1103,3 +1113,208 @@ async def test_run_stats_carry_the_fetchers_retry_counts(tmp_path, monkeypatch):
     fetcher.check_urls = counting
     result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, fetcher)
     assert result.stats["urls_retried"] == 1 and result.stats["urls_recovered_on_retry"] == 1
+
+
+
+# ── review round: a search-supported finding cites the page its quote came from ─────────────────────────
+INVENTED = "https://stats.no-such-domain-xyz.invalid/report"
+
+
+def _unchecked_run(tmp_path, monkeypatch, verify, *, page_mode=True, numeric=False, **spec_over):
+    _settings(monkeypatch)
+    extra = {"share": 0.42} if numeric else {}
+    fbd = {"supply": [finding("k1", INVENTED, "42% of residents speak Malay at home", **extra)]}
+    wire = Wire(research_reply(fbd, verify))
+    spec = spec_of(findings_by_dim=fbd, page_mode=page_mode, **spec_over)
+    fetcher = PageFetcher(statuses={INVENTED: "unchecked_network"})
+    return wire, run_swarm(tmp_path, spec, wire, fetcher)
+
+
+@pytest.mark.parametrize("numeric", [False, True])
+async def test_an_invented_url_is_never_supported_by_a_vote_that_quotes_it_back(
+    tmp_path, monkeypatch, numeric
+):
+    quote = "42% of residents speak Malay at home"
+    _, run = _unchecked_run(
+        tmp_path, monkeypatch, lambda p: ok(verdict(True, "high", quote, source_url=INVENTED)),
+        numeric=numeric,
+    )
+    f = (await run).findings[0]
+    assert f["_verdict"] == "unverified" and "_verified_url" not in f
+    assert any("no source URL" in p for p in f["_problems"])
+
+
+async def test_an_invented_url_is_supported_only_through_another_cited_page(tmp_path, monkeypatch):
+    other = "https://www.dosm.gov.my/language-census-2020"
+    quote = "42% of residents speak Malay at home"
+    _, run = _unchecked_run(
+        tmp_path, monkeypatch,
+        lambda p: ok(verdict(True, "high", quote, source_url=other), annotations=[other]),
+    )
+    f = (await run).findings[0]
+    assert f["_verdict"] == "supported" and f["_verified_url"] == other
+    assert f["_url_status"] == "unchecked_network" and f["url"] == INVENTED
+
+
+async def test_a_quoted_url_the_search_did_not_return_is_not_support(tmp_path, monkeypatch):
+    quote = "42% of residents speak Malay at home"
+    _, run = _unchecked_run(
+        tmp_path, monkeypatch,
+        lambda p: ok(verdict(True, "high", quote, source_url="https://made-up.example/x"),
+                     annotations=["https://www.dosm.gov.my/real"]),
+    )
+    assert (await run).findings[0]["_verdict"] == "unverified"
+
+
+async def test_a_supported_vote_without_a_source_url_leaves_the_finding_unchecked(tmp_path, monkeypatch):
+    _, run = _unchecked_run(
+        tmp_path, monkeypatch, lambda p: ok(verdict(True, "high", "42% speak Malay", source_url=""))
+    )
+    f = (await run).findings[0]
+    assert f["_verdict"] == "unverified" and f["_verdict"] != "supported"
+
+
+@pytest.mark.parametrize(("quote", "src", "expected"), [
+    ("", "", "unverified"),                                         # legacy needs no quote, but unchecked does
+    ("42% of residents speak Malay at home", INVENTED, "unverified"),    # quoting the invented URL back
+    ("42% of residents speak Malay at home", "https://www.dosm.gov.my/c", "supported"),
+])
+async def test_legacy_mode_needs_one_quoted_and_sourced_vote_for_an_unchecked_url(
+    tmp_path, monkeypatch, quote, src, expected
+):
+    _, run = _unchecked_run(
+        tmp_path, monkeypatch, lambda p: ok(verdict(True, "high", quote, source_url=src)),
+        page_mode=False, verifier_votes=3, verifier_models=None, verifier_escalate_votes=0,
+    )
+    f = (await run).findings[0]
+    assert f["_verdict"] == expected
+    if expected == "supported":
+        assert f["_verified_url"] == src
+
+
+# ── review round: the retry streams, a wall cap, more labels ────────────────────────────────────────────
+
+
+class _Drip(httpx.AsyncByteStream):
+    """A body that drips one byte a minute: reading it would hang the check."""
+
+    def __init__(self):
+        self.read = 0
+
+    async def __aiter__(self):
+        import asyncio
+
+        while True:
+            self.read += 1
+            yield b"x"
+            await asyncio.sleep(60)
+
+
+async def test_the_check_takes_the_status_of_a_slow_drip_body_without_reading_it(monkeypatch):
+    import asyncio
+
+    drip, calls = _Drip(), []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("slow")
+        return httpx.Response(200, stream=drip)
+
+    fetcher, _ = _liveness_fetcher(monkeypatch, handler)
+    try:
+        url = "https://www.gso.gov.vn/x"
+        out = await asyncio.wait_for(fetcher.check_urls([url]), timeout=5)
+        assert out == {url: "ok"} and drip.read == 0
+        assert "range" not in {k.lower() for k in calls[1].headers}      # the retry asks for the page itself
+    finally:
+        await fetcher.aclose()
+
+
+async def test_the_retry_pass_is_wall_capped_and_pending_urls_stay_unchecked_timeout(monkeypatch):
+    import asyncio
+
+    from ultimatescrape.fetch import http as http_mod
+
+    monkeypatch.setattr(http_mod, "settings", dataclasses.replace(http_mod.settings, url_check_retry_cap_s=0.2))
+    calls = []
+
+    async def handler(request):
+        calls.append(request)
+        if len(calls) <= 2:
+            raise httpx.ConnectError("reset")
+        if "fast" in str(request.url):
+            return httpx.Response(200)
+        await asyncio.sleep(30)                       # hangs past the cap
+        return httpx.Response(200)
+
+    fetcher, _ = _liveness_fetcher(monkeypatch, handler)
+    try:
+        hung, fast = "https://hung.example/x", "https://fast.example/x"
+        out = await asyncio.wait_for(fetcher.check_urls([hung, fast]), timeout=5)
+        assert out == {hung: "unchecked_timeout", fast: "ok"}
+        assert fetcher.url_check_counts == {"checked": 2, "retried": 2, "recovered": 1, "unchecked": 1}
+    finally:
+        await fetcher.aclose()
+
+
+@pytest.mark.parametrize(("failure", "label"), [
+    (httpx.TooManyRedirects("loop"), "unchecked_redirects"),
+    (httpx.DecodingError("bad gzip"), "unchecked_decoding"),
+    (416, "unchecked_416"),
+])
+async def test_redirect_loops_decoding_errors_and_416_are_unchecked(monkeypatch, failure, label):
+    def handler(request):
+        if isinstance(failure, Exception):
+            raise failure
+        return httpx.Response(failure)
+
+    fetcher, _ = _liveness_fetcher(monkeypatch, handler)
+    try:
+        assert await fetcher.check_urls(["https://a.example/x"]) == {"https://a.example/x": label}
+    finally:
+        await fetcher.aclose()
+
+
+@pytest.mark.parametrize("bad", ["https://exa\x00mple.org/x", "https://exa\nmple.org/x"])
+async def test_an_invalid_url_is_invalid_without_a_retry(monkeypatch, bad):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200)
+
+    fetcher, sleeps = _liveness_fetcher(monkeypatch, handler)
+    try:
+        assert await fetcher.check_urls([bad]) == {bad: "invalid"}
+        assert calls == [] and sleeps == []
+    finally:
+        await fetcher.aclose()
+
+
+async def test_retries_off_checks_once(monkeypatch):
+    from ultimatescrape.fetch import http as http_mod
+
+    monkeypatch.setattr(http_mod, "settings", dataclasses.replace(http_mod.settings, url_check_retries=False))
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        raise httpx.ReadTimeout("slow")
+
+    fetcher, sleeps = _liveness_fetcher(monkeypatch, handler)
+    try:
+        assert await fetcher.check_urls(["https://a.example/x"]) == {"https://a.example/x": "unchecked_timeout"}
+        assert len(calls) == 1 and sleeps == []
+        assert fetcher.url_check_counts["retried"] == 0
+    finally:
+        await fetcher.aclose()
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("0", False), ("false", False), ("OFF", False), ("no", False),
+    ("1", True), ("true", True), ("", True), ("junk", True),
+])
+def test_url_check_retries_is_a_boolean_env_var(monkeypatch, raw, expected):
+    monkeypatch.setenv("USCRAPE_URL_CHECK_RETRIES", raw)
+    assert Settings().url_check_retries is expected
