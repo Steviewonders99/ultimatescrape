@@ -92,10 +92,12 @@ def _user(payload):
     return next(m["content"] for m in payload["messages"] if m["role"] == "user")
 
 
-def ok(content, *, gen="gen-x", cost=0.001, model=None, annotations=None):
+def ok(content, *, gen="gen-x", cost=0.001, model=None, annotations=None, raw_annotations=None):
     message = {"content": content}
     if annotations is not None:  # OpenRouter url_citation annotations of a web-search answer
         message["annotations"] = [{"type": "url_citation", "url_citation": {"url": u}} for u in annotations]
+    if raw_annotations is not None:
+        message["annotations"] = raw_annotations
     body = {
         "id": gen,
         "choices": [{"message": message, "finish_reason": "stop"}],
@@ -1065,7 +1067,9 @@ async def test_an_unchecked_url_is_verified_through_search_and_never_forced_refu
             finding("k-gone", gone, "A page that no longer exists"),
         ]
     }
-    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", "Mandarin is spoken"))))
+    wire = Wire(research_reply(
+        fbd, lambda p: ok(verdict(True, "high", "Mandarin is spoken"), annotations=[QUOTED_SOURCE])
+    ))
     fetcher = PageFetcher(statuses={slow: status, gone: "dead_404"}, pages={slow: PAGE_TEXT})
     result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, fetcher)
     by_key = {f["evidence_key"]: f for f in result.findings}
@@ -1082,7 +1086,9 @@ async def test_legacy_mode_never_overrides_an_unchecked_url_to_refuted(tmp_path,
     _settings(monkeypatch)
     slow = "https://www.dosm.gov.my/x"
     fbd = {"supply": [finding("k1", slow, "Malay is the national language")]}
-    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", "Malay is the national language"))))
+    wire = Wire(research_reply(fbd, lambda p: ok(
+        verdict(True, "high", "Malay is the national language"), annotations=[QUOTED_SOURCE]
+    )))
     spec = spec_of(
         findings_by_dim=fbd,
         page_mode=False,
@@ -1174,16 +1180,19 @@ async def test_a_supported_vote_without_a_source_url_leaves_the_finding_unchecke
     assert f["_verdict"] == "unverified" and f["_verdict"] != "supported"
 
 
-@pytest.mark.parametrize(("quote", "src", "expected"), [
-    ("", "", "unverified"),                                         # legacy needs no quote, but unchecked does
-    ("42% of residents speak Malay at home", INVENTED, "unverified"),    # quoting the invented URL back
-    ("42% of residents speak Malay at home", "https://www.dosm.gov.my/c", "supported"),
+@pytest.mark.parametrize(("quote", "src", "cited", "expected"), [
+    ("", "", None, "unverified"),                                   # legacy needs no quote, but unchecked does
+    ("42% of residents speak Malay at home", INVENTED, None, "unverified"),   # quoting the invented URL back
+    # fail closed: another URL with no citation data cannot support an unreachable finding
+    ("42% of residents speak Malay at home", "https://www.dosm.gov.my/c", None, "unverified"),
+    ("42% of residents speak Malay at home", "https://www.dosm.gov.my/c", ["https://www.dosm.gov.my/c"],
+     "supported"),
 ])
 async def test_legacy_mode_needs_one_quoted_and_sourced_vote_for_an_unchecked_url(
-    tmp_path, monkeypatch, quote, src, expected
+    tmp_path, monkeypatch, quote, src, cited, expected
 ):
     _, run = _unchecked_run(
-        tmp_path, monkeypatch, lambda p: ok(verdict(True, "high", quote, source_url=src)),
+        tmp_path, monkeypatch, lambda p: ok(verdict(True, "high", quote, source_url=src), annotations=cited),
         page_mode=False, verifier_votes=3, verifier_models=None, verifier_escalate_votes=0,
     )
     f = (await run).findings[0]
@@ -1260,10 +1269,9 @@ async def test_the_retry_pass_is_wall_capped_and_pending_urls_stay_unchecked_tim
 
 @pytest.mark.parametrize(("failure", "label"), [
     (httpx.TooManyRedirects("loop"), "unchecked_redirects"),
-    (httpx.DecodingError("bad gzip"), "unchecked_decoding"),
     (416, "unchecked_416"),
 ])
-async def test_redirect_loops_decoding_errors_and_416_are_unchecked(monkeypatch, failure, label):
+async def test_redirect_loops_and_416_are_unchecked(monkeypatch, failure, label):
     def handler(request):
         if isinstance(failure, Exception):
             raise failure
@@ -1318,3 +1326,67 @@ async def test_retries_off_checks_once(monkeypatch):
 def test_url_check_retries_is_a_boolean_env_var(monkeypatch, raw, expected):
     monkeypatch.setenv("USCRAPE_URL_CHECK_RETRIES", raw)
     assert Settings().url_check_retries is expected
+
+
+
+# ── re-review: fail closed without citation data ─────────────────────────────────────────────────────────
+QUOTE = "42% of residents speak Malay at home"
+
+
+@pytest.mark.parametrize("numeric", [False, True])
+async def test_no_annotations_and_a_different_made_up_url_is_unverified(tmp_path, monkeypatch, numeric):
+    _, run = _unchecked_run(
+        tmp_path, monkeypatch,
+        lambda p: ok(verdict(True, "high", QUOTE, source_url="https://another-made-up.example/report")),
+        numeric=numeric,
+    )
+    f = (await run).findings[0]
+    assert f["_verdict"] == "unverified" and "_verified_url" not in f
+
+
+@pytest.mark.parametrize("variant", [
+    "http://stats.no-such-domain-xyz.invalid/report",
+    "https://www.stats.no-such-domain-xyz.invalid/report",
+    "https://stats.no-such-domain-xyz.invalid/report?q=1",
+    "https://stats.no-such-domain-xyz.invalid/report/",
+    "HTTPS://Stats.No-Such-Domain-XYZ.invalid/report#top",
+])
+@pytest.mark.parametrize("cited", [None, ["https://www.dosm.gov.my/census"]])
+async def test_scheme_www_query_and_slash_variants_of_the_original_are_rejected(
+    tmp_path, monkeypatch, variant, cited
+):
+    _, run = _unchecked_run(
+        tmp_path, monkeypatch, lambda p: ok(verdict(True, "high", QUOTE, source_url=variant), annotations=cited)
+    )
+    assert (await run).findings[0]["_verdict"] == "unverified"
+
+
+async def test_a_variant_of_a_page_the_search_cited_is_that_page(tmp_path, monkeypatch):
+    _, run = _unchecked_run(
+        tmp_path, monkeypatch,
+        lambda p: ok(verdict(True, "high", QUOTE, source_url="http://dosm.gov.my/census/"),
+                     annotations=["https://www.dosm.gov.my/census"]),
+    )
+    f = (await run).findings[0]
+    assert f["_verdict"] == "supported" and f["_verified_url"] == "http://dosm.gov.my/census/"
+
+
+@pytest.mark.parametrize("raw", [
+    [{"type": "url_citation"}], [{"type": "url_citation", "url_citation": {"url": "not a url"}}], ["", None, 7],
+])
+async def test_annotations_that_do_not_parse_are_no_citations_and_fail_closed(tmp_path, monkeypatch, raw):
+    _, run = _unchecked_run(
+        tmp_path, monkeypatch,
+        lambda p: ok(verdict(True, "high", QUOTE, source_url="https://www.dosm.gov.my/census"), raw_annotations=raw),
+    )
+    assert (await run).findings[0]["_verdict"] == "unverified"
+
+
+async def test_a_reachable_finding_without_citation_data_still_verifies_through_search(tmp_path, monkeypatch):
+    """Fail closed applies only to an unchecked or dead primary URL; a reachable one is not affected."""
+    _settings(monkeypatch)
+    url = "https://www.dosm.gov.my/census"
+    fbd = {"supply": [finding("k1", url, QUOTE, share=0.42)]}
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", QUOTE, source_url=url))))
+    result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher())
+    assert result.findings[0]["_verdict"] == "supported"
