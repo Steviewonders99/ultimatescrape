@@ -82,12 +82,24 @@ def _citation_urls(citations: object) -> list[str] | None:
     return [u for u in out if u] or None
 
 
-def _source_url(vote: dict | None, finding_url: str | None, unreachable: bool) -> str | None:
-    """The URL a search-grounded supporting vote quoted, or None when it names none it can stand on.
+def _page_key(url: object) -> str:
+    """A URL with its scheme, a leading ``www.``, query, fragment and trailing slash removed: two URLs with the
+    same page key are the same page for the purpose of "another page said it"."""
+    text = _norm_url(url)
+    if not text:
+        return ""
+    text = text.split("://", 1)[1].split("?", 1)[0].rstrip("/")
+    return text[4:] if text.startswith("www.") else text
 
-    A vote must name an http(s) ``source_url``. When the search reported its citations, the URL must be one
-    of them. When it did not, a vote may not stand on the finding's own URL if that URL was unreachable at
-    the liveness check (an invented URL on a dead domain is never "confirmed" by a model saying so)."""
+
+def _source_url(vote: dict | None, finding_url: str | None, unreachable: bool) -> str | None:
+    """The URL a search-grounded supporting vote quoted, or None when it names none it can stand on. Fails closed.
+
+    A vote must name an http(s) ``source_url``. When the search returned parseable citations, the URL must be
+    one of them. For a finding whose own URL was unreachable at the liveness check (unchecked or dead), a vote
+    can stand only on a URL the search itself cited: with no citation data (or annotations that do not parse),
+    it cannot support at all; with citations, a variant of a URL (scheme, ``www.``, query or trailing slash) is
+    that URL, so a variant of the original is accepted only when the search cited the original. An invented URL is never "confirmed" by a model naming another invented URL."""
     if not vote:
         return None
     raw = str(vote.get("source_url") or vote.get("url") or "").strip()
@@ -95,11 +107,11 @@ def _source_url(vote: dict | None, finding_url: str | None, unreachable: bool) -
     if not url:
         return None
     cited = vote.get("_cited")
-    if cited is not None:
-        return raw if url in cited else None
-    if unreachable and url == _norm_url(finding_url):
-        return None
-    return raw
+    if cited is None:
+        return None if unreachable else raw
+    # Membership by page key, so a cited page's scheme/www/query variant is the same page. When the search cited
+    # the very page the liveness check could not reach, the page exists and the quote is from it: accepted.
+    return raw if _page_key(url) in {_page_key(c) for c in cited} else None
 
 
 @dataclass

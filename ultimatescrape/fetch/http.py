@@ -280,7 +280,7 @@ class Fetcher:
         the check open.
 
         Labels: ``ok``, ``redirect_ok``, ``blocked_<401|403|429>``, ``dead_<404|410>``, ``invalid``, and
-        ``unchecked_<timeout|network|redirects|decoding|code>`` for an answer that says nothing about whether
+        ``unchecked_<timeout|network|redirects|code>`` for an answer that says nothing about whether
         the page exists. An unchecked URL is checked once more after a backoff, without the Range header
         (``url_check_retries``, a boolean); the whole retry pass is capped at ``url_check_retry_cap_s`` and
         a URL still pending then stays ``unchecked_timeout``. The counts of this call, all in URLs, are left
@@ -311,8 +311,7 @@ class Fetcher:
                 return url, "unchecked_network"
             except httpx.TooManyRedirects:
                 return url, "unchecked_redirects"
-            except httpx.DecodingError:
-                return url, "unchecked_decoding"
+            # No DecodingError branch: the body is never read, so it cannot be decoded (or fail to be).
             except Exception:  # noqa: BLE001
                 return url, "invalid"
 
