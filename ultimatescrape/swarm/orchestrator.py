@@ -285,7 +285,9 @@ class Swarm:
             "urls_blocked": sum(
                 1 for f in merged if str(f.get("_url_status", "")).startswith("blocked")
             ),
-            # timeout / network / 5xx after one retry: verified through search, never refuted for it
+            # timeout / network / 5xx after one retry: verified through search, never refuted for it.
+            # Units: urls_dead, urls_blocked, urls_unchecked and unchecked_* count FINDINGS (by the status
+            # of their primary URL); urls_retried and urls_recovered_on_retry count distinct URLs.
             "urls_unchecked": sum(1 for f in merged if _is_unchecked(f.get("_url_status"))),
             "urls_retried": self._url_counts.get("retried", 0),
             "urls_recovered_on_retry": self._url_counts.get("recovered", 0),
