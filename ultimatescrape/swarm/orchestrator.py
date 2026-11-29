@@ -82,14 +82,29 @@ def _citation_urls(citations: object) -> list[str] | None:
     return [u for u in out if u] or None
 
 
+#: Path endings whose page is chosen by the query (``/search?q=``, ``/view?id=``, ``/?p=``): the query stays.
+_GENERIC_PAGES = frozenset({
+    "", "search", "view", "index", "index.php", "index.html", "index.htm", "index.asp", "index.aspx",
+    "default.aspx", "default.asp", "page", "item", "show", "detail", "details", "article", "results", "query",
+    "find", "lookup", "display", "viewer", "doc", "document", "download", "file", "get", "content", "node",
+})
+
+
 def _page_key(url: object) -> str:
-    """A URL with its scheme, a leading ``www.``, query, fragment and trailing slash removed: two URLs with the
-    same page key are the same page for the purpose of "another page said it"."""
+    """A URL with its scheme, a leading ``www.``, fragment and trailing slash removed, and its query too unless the
+    path is generic (``_GENERIC_PAGES``: the query picks the page). Two URLs with the same page key are the same
+    page for the purpose of "another page said it"."""
     text = _norm_url(url)
     if not text:
         return ""
-    text = text.split("://", 1)[1].split("?", 1)[0].rstrip("/")
-    return text[4:] if text.startswith("www.") else text
+    rest = text.split("://", 1)[1]
+    path, _, query = rest.partition("?")
+    path = path.rstrip("/")
+    host, _, tail = path.partition("/")
+    last = tail.rsplit("/", 1)[-1] if tail else ""
+    host = host[4:] if host.startswith("www.") else host
+    key = f"{host}/{tail}" if tail else host
+    return f"{key}?{query}" if query and last in _GENERIC_PAGES else key
 
 
 def _source_url(vote: dict | None, finding_url: str | None, unreachable: bool) -> str | None:
@@ -679,7 +694,9 @@ class Swarm:
                 for v in live
                 if v.get("supported")
                 and str(v.get("quote") or "").strip()
-                and (src := _source_url(v, url, True))
+                and (src := _source_url(
+                    v, url, _is_unchecked(finding.get("_url_status")) or _is_dead(finding.get("_url_status"))
+                ))
             ]
             if sourced:
                 finding["_verified_url"] = sourced[0]
