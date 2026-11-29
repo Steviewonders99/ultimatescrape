@@ -1382,11 +1382,45 @@ async def test_annotations_that_do_not_parse_are_no_citations_and_fail_closed(tm
     assert (await run).findings[0]["_verdict"] == "unverified"
 
 
-async def test_a_reachable_finding_without_citation_data_still_verifies_through_search(tmp_path, monkeypatch):
-    """Fail closed applies only to an unchecked or dead primary URL; a reachable one is not affected."""
+@pytest.mark.parametrize("numeric", [False, True])
+async def test_a_reachable_finding_without_citation_data_still_verifies_through_search(
+    tmp_path, monkeypatch, numeric
+):
+    """Fail closed applies only to an unchecked or dead primary URL; a reachable one is not affected. The URL is
+    ok at the liveness check but its page is unreadable (PageFetcher has no page for it), so the text claim is
+    search-grounded too, and no vote carries citation data."""
     _settings(monkeypatch)
     url = "https://www.dosm.gov.my/census"
-    fbd = {"supply": [finding("k1", url, QUOTE, share=0.42)]}
+    extra = {"share": 0.42} if numeric else {}
+    fbd = {"supply": [finding("k1", url, QUOTE, **extra)]}
     wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", QUOTE, source_url=url))))
-    result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher())
-    assert result.findings[0]["_verdict"] == "supported"
+    result = await run_swarm(tmp_path, spec_of(findings_by_dim=fbd), wire, PageFetcher(statuses={url: "ok"}))
+    f = result.findings[0]
+    assert f["_verify_mode"] == "search" and f["_url_status"] == "ok"
+    assert all(c["tools"][0]["type"] == "openrouter:web_search" for c in wire.verify_calls())
+    assert f["_verdict"] == "supported" and f["_verified_url"] == url
+
+
+@pytest.mark.parametrize(("status", "expected"), [("unchecked_timeout", "unverified"), ("ok", "supported")])
+async def test_legacy_mode_fails_closed_only_for_an_unreachable_url(tmp_path, monkeypatch, status, expected):
+    """F1: legacy mode passes the finding's real reachability to _source_url (not a hard-coded True)."""
+    _settings(monkeypatch)
+    url = "https://www.dosm.gov.my/census"
+    fbd = {"supply": [finding("k1", url, QUOTE)]}
+    wire = Wire(research_reply(fbd, lambda p: ok(verdict(True, "high", QUOTE, source_url=url))))
+    spec = spec_of(findings_by_dim=fbd, page_mode=False, verifier_votes=3, verifier_models=None,
+                   verifier_escalate_votes=0)
+    f = (await run_swarm(tmp_path, spec, wire, PageFetcher(statuses={url: status}))).findings[0]
+    assert f["_verdict"] == expected
+    assert (f.get("_verified_url") == url) is (expected == "supported")
+
+
+@pytest.mark.parametrize(("a", "b", "same"), [
+    ("https://x.example/report", "http://www.x.example/report/?utm=1", True),
+    ("https://x.example/search?q=malay", "https://x.example/search?q=thai", False),
+    ("https://x.example/view?id=1", "https://www.x.example/view/?id=2", False),
+    ("https://x.example/?p=12", "https://x.example/?p=13", False),
+    ("https://x.example/index.php?id=7", "http://x.example/index.php?id=7", True),
+])
+def test_a_generic_path_keeps_its_query_in_the_page_key(a, b, same):
+    assert (orch_mod._page_key(a) == orch_mod._page_key(b)) is same
