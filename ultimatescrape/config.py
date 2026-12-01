@@ -106,10 +106,14 @@ class Settings:
         default_factory=lambda: _env("USCRAPE_LLM_BASE_URL", "https://openrouter.ai/api/v1")
     )
     # Some setups store an OpenRouter key under KIMI_API_KEY; accept both spellings.
+    # repr=False: Settings is frozen and gets printed in tracebacks, pytest's
+    # assertion rewriting, and `uscrape debug`-style dumps — it must never
+    # render the live OpenRouter key.
     api_key: str = field(
         default_factory=lambda: _env("OPENROUTER_API_KEY")
         or _env("KIMI_API_KEY")
-        or _env("MOONSHOT_API_KEY")
+        or _env("MOONSHOT_API_KEY"),
+        repr=False,
     )
     models: list[str] = field(
         default_factory=lambda: _env_list(
