@@ -93,7 +93,24 @@ _BLS_STAT = {
 _BLS_MISSING = {"-": "not published", "*": "not available", "#": "top-coded"}
 _TOP_CODE_NOTE = "top-coded: at or above the highest wage BLS publishes"
 
-_CACHE_TTL_DAYS = 30
+#: OEWS publishes once a year (spring); a 7-day TTL bounds how long a cached
+#: answer can outlive a new release. The key also carries the year range.
+_CACHE_TTL_DAYS = 7
+#: We send no startyear/endyear, so BLS answers with its latest OEWS year.
+_BLS_YEAR_RANGE = "latest"
+
+#: Year each country adopted the euro (ISO2, plus Eurostat's EL). A reference
+#: year before adoption means Eurostat's EUR figure is a conversion.
+EURO_ADOPTION_YEAR = {
+    "AT": 1999, "BE": 1999, "DE": 1999, "ES": 1999, "FI": 1999, "FR": 1999,
+    "IE": 1999, "IT": 1999, "LU": 1999, "NL": 1999, "PT": 1999,
+    "EL": 2001, "GR": 2001, "SI": 2007, "CY": 2008, "MT": 2008, "SK": 2009,
+    "EE": 2011, "LV": 2014, "LT": 2015, "HR": 2023, "BG": 2026,
+}
+_EUR_CONVERTED_NOTE = (
+    "converted to EUR by Eurostat; this country used its national currency in the "
+    "reference year"
+)
 
 
 # ── Data ─────────────────────────────────────────────────────────────────────
@@ -116,6 +133,8 @@ class OccWage:
     url: str
     note: str = ""
     series_id: str = ""
+    #: What was actually called, e.g. "POST https://... seriesid=OEU...".
+    request: str = ""
 
 
 class OccWageError(Exception):
@@ -172,6 +191,14 @@ def isco_major(isco: str) -> str:
     return i[0]
 
 
+def _eur_conversion_note(geo: str, unit: str, reference_year: str) -> str:
+    """'; converted to EUR ...' when a EUR figure predates the euro there."""
+    adopted = EURO_ADOPTION_YEAR.get(geo)
+    if unit != "EUR" or adopted is None or not reference_year[:4].isdigit():
+        return ""
+    return f"; {_EUR_CONVERTED_NOTE}" if int(reference_year[:4]) < adopted else ""
+
+
 def _area_label(area_level: str, area_code: str) -> str:
     if area_level == "national":
         return "US"
@@ -219,10 +246,13 @@ class OccWageClient:
 
     # ── cache ────────────────────────────────────────────────────────────────
 
-    def _cache_path(self, series: list[str]) -> Path | None:
+    def _cache_path(
+        self, series: list[str], year_range: str = _BLS_YEAR_RANGE
+    ) -> Path | None:
         if not self._cache_dir:
             return None
-        digest = hashlib.sha256(",".join(sorted(series)).encode()).hexdigest()[:20]
+        material = ",".join(sorted(series)) + "|years=" + year_range
+        digest = hashlib.sha256(material.encode()).hexdigest()[:20]
         return self._cache_dir / f"bls_{digest}.json"
 
     def _cache_read(self, series: list[str]) -> list[OccWage] | None:
@@ -347,7 +377,8 @@ class OccWageClient:
                     currency="USD",
                     reference_period=year,
                     retrieved=self._today,
-                    url=f"{BLS_URL}/{sid}",
+                    url=BLS_URL + "/",
+                    request=f"POST {BLS_URL}/ seriesid={sid} years={_BLS_YEAR_RANGE}",
                     note="; ".join(notes),
                     series_id=sid,
                 )
@@ -406,6 +437,7 @@ class OccWageClient:
             if r.get("unit_code") != unit or r.get("value") is None:
                 continue
             group = r.get("isco08", f"OC{major}")
+            ref = str(r.get("time_code") or r.get("time") or "")
             rows.append(
                 OccWage(
                     source="eurostat_ses",
@@ -418,13 +450,15 @@ class OccWageClient:
                     period="hour",
                     amount=float(r["value"]),
                     currency=currency,
-                    reference_period=str(r.get("time_code") or r.get("time") or ""),
+                    reference_period=ref,
                     retrieved=self._today,
                     url=request_url,
+                    request=f"GET {request_url}",
                     note=(
                         f"broad job group: ISCO-08 major group {major} ({group}), "
                         f"not occupation {isco}; mean gross hourly earnings (SES publishes "
                         "no median by occupation); enterprises with 10+ employees"
+                        + _eur_conversion_note(g, unit, ref)
                     ),
                     series_id=f"{SES_DATASET}:A.T.ERN.TOTAL.GE10.OC{major}.{unit}.{g}",
                 )
@@ -499,6 +533,7 @@ class OccWageClient:
                     reference_period=rec.get("TIME_PERIOD", ""),
                     retrieved=self._today,
                     url=request_url,
+                    request=f"GET {request_url}",
                     note="; ".join(extras),
                     series_id=f"{dataflow}/{key}",
                 )

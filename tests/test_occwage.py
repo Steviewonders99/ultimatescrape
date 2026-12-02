@@ -115,7 +115,7 @@ async def test_bls_oews_parses_hourly_median_and_p75():
     assert med.series_id == "OEUM003108000000027402108"
     assert med.source == "bls_oews" and med.code_system == "SOC2018"
     assert med.area_level == "metro" and med.retrieved == TODAY
-    assert med.url.endswith("/OEUM003108000000027402108")
+    assert med.url == "https://api.bls.gov/publicAPI/v2/timeseries/data/"
     assert len(rows) == 6
     # One POST, keyless, carrying all six series; no key ever reaches a row url.
     assert len(seen) == 1 and seen[0].method == "POST"
@@ -180,6 +180,43 @@ async def test_bls_refusal_is_not_cached(tmp_path):
     assert len(seen) == 2
 
 
+async def test_bls_row_records_the_real_post_request():
+    seen: list[httpx.Request] = []
+    async with _client("bls_la_photographers.json", seen) as client:
+        rows = await client.bls_oews("27-4021", area_level="metro", area_code="0031080")
+    med = next(r for r in rows if r.stat == "median" and r.period == "hour")
+    # url is exactly the endpoint called; the request line names method and series.
+    assert med.url == str(seen[0].url)
+    assert med.request.startswith("POST " + med.url)
+    assert "seriesid=OEUM003108000000027402108" in med.request
+    assert "years=latest" in med.request
+
+
+async def test_bls_cache_key_includes_year_range(tmp_path):
+    client = _client("bls_la_photographers.json", cache_dir=tmp_path)
+    series = ["OEUN000000000000027402108"]
+    assert client._cache_path(series, "latest") != client._cache_path(series, "2024-2025")
+    await client.__aexit__()
+
+
+async def test_bls_cache_expires_after_7_days(tmp_path):
+    seen: list[httpx.Request] = []
+    async with _client("bls_la_photographers.json", seen, cache_dir=tmp_path) as client:
+        await client.bls_oews("27-4021", area_level="metro", area_code="0031080")
+    cached = next(tmp_path.glob("bls_*.json"))
+    payload = json.loads(cached.read_text())
+    payload["saved"] = "2026-11-25"  # 7 days before TODAY: still fresh
+    cached.write_text(json.dumps(payload))
+    async with _client("bls_la_photographers.json", seen, cache_dir=tmp_path) as client:
+        await client.bls_oews("27-4021", area_level="metro", area_code="0031080")
+    assert len(seen) == 1
+    payload["saved"] = "2026-11-24"  # 8 days: expired, refetched
+    cached.write_text(json.dumps(payload))
+    async with _client("bls_la_photographers.json", seen, cache_dir=tmp_path) as client:
+        await client.bls_oews("27-4021", area_level="metro", area_code="0031080")
+    assert len(seen) == 2
+
+
 # ── Eurostat SES ─────────────────────────────────────────────────────────────
 
 
@@ -205,6 +242,18 @@ async def test_eurostat_non_euro_uses_nac():
         rows = await client.eurostat_ses("2643", "PL")
     assert rows[0].currency == "PLN" and rows[0].amount == 53.49
     assert seen[0].url.params["unit"] == "NAC"
+
+
+async def test_eurostat_eur_before_adoption_noted():
+    note = "converted to EUR by Eurostat; this country used its national currency in the reference year"
+    async with _client("eurostat_ses_de_oc2.json") as client:
+        hr = await client.eurostat_ses("2643", "HR")  # euro from 2023; SES year 2022
+        bg = await client.eurostat_ses("2643", "BG")  # euro from 2026
+        de = await client.eurostat_ses("2643", "DE")
+    assert note in hr[0].note and note in bg[0].note
+    assert hr[0].currency == "EUR"
+    assert note not in de[0].note
+    assert de[0].request == "GET " + de[0].url
 
 
 async def test_eurostat_greece_uses_el():
