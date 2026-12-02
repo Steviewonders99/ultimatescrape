@@ -1,0 +1,113 @@
+{
+ "status": "REQUEST_SUCCEEDED",
+ "responseTime": 41,
+ "message": [
+  "No Data Available for Series OEUM003108000000027402108 Year: 2023",
+  "No Data Available for Series OEUM003108000000027402108 Year: 2024",
+  "No Data Available for Series OEUM003108000000027402109 Year: 2023",
+  "No Data Available for Series OEUM003108000000027402109 Year: 2024",
+  "No Data Available for Series OEUM003108000000027402113 Year: 2023",
+  "No Data Available for Series OEUM003108000000027402113 Year: 2024",
+  "No Data Available for Series OEUM003108000000027402103 Year: 2023",
+  "No Data Available for Series OEUM003108000000027402103 Year: 2024",
+  "No Data Available for Series OEUM003108000000027402104 Year: 2023",
+  "No Data Available for Series OEUM003108000000027402104 Year: 2024",
+  "No Data Available for Series OEUM003108000000027402114 Year: 2023",
+  "No Data Available for Series OEUM003108000000027402114 Year: 2024"
+ ],
+ "Results": {
+  "series": [
+   {
+    "seriesID": "OEUM003108000000027402103",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "35.35",
+      "footnotes": [
+       {}
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUM003108000000027402104",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "73520",
+      "footnotes": [
+       {}
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUM003108000000027402108",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "23.00",
+      "footnotes": [
+       {}
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUM003108000000027402109",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "38.01",
+      "footnotes": [
+       {}
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUM003108000000027402113",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "47840",
+      "footnotes": [
+       {}
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUM003108000000027402114",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "79060",
+      "footnotes": [
+       {}
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "_fixture": "LIVE recorded 2026-12-02: BLS v2 keyless POST, 6 OEWS series SOC 27-4021 LA metro CBSA 31080"
+}

@@ -78,14 +78,22 @@ NORTH_AMERICA = [
         auth=Auth.KEY_FREE,
         env_var="BLS_API_KEY",
         signup_url="https://data.bls.gov/registrationEngine/",
-        coverage=("employment", "wages", "prices", "productivity", "job openings"),
-        rate_limit="registered: 500 queries/day, 50 series/query, 20 years/query; 50 req/10s",
+        coverage=(
+            "employment", "wages", "prices", "productivity", "job openings", "occupation wages",
+        ),
+        rate_limit=(
+            "registered: 500 queries/day, 50 series/query, 20 years/query; 50 req/10s. "
+            "Keyless: 25 queries/day, 25 series/query, 10 years/query"
+        ),
         gotchas=(
             "Multi-series requests are POST with a JSON body; the GET form is v1 and "
             "handles one series. Errors return HTTP 200 with REQUEST_NOT_PROCESSED in "
             "the body. Series IDs are constructed codes you build yourself "
             "(CUUR0000SA0 = CPI-U all items), not names. Registration expires and "
-            "needs renewing."
+            "needs renewing. OEWS API serves the latest year only; '#' = top-coded. "
+            "OEWS ids: OEU + N/S/M + area(7) + 000000 + SOC(6) + datatype "
+            "(08 hourly median, 13 annual median); '-' = not published (annual-only "
+            "occupations have blank hourly series). Client: sources/occwage.py."
         ),
         verified=True,
     ),
@@ -225,7 +233,10 @@ EUROPE = [
         protocol=Protocol.REST_JSON,
         auth=Auth.NONE,
         docs_url="https://ec.europa.eu/eurostat/web/user-guides/data-browser/api-data-access/",
-        coverage=("population", "labour", "economy", "trade", "environment", "health"),
+        coverage=(
+            "population", "labour", "economy", "trade", "environment", "health",
+            "occupation wages",
+        ),
         formats=("json-stat", "sdmx", "csv", "tsv"),
         gotchas=(
             "The single highest-leverage European source: one endpoint instead of 27 "
@@ -233,7 +244,9 @@ EUROPE = [
             "JSON-stat 2.0 — a dense index/value format, not readable raw. Oversized "
             "requests return HTTP 413 ASYNCHRONOUS_RESPONSE, which means re-poll the "
             "same URL rather than expecting a callback. The old /eurostat/wdds/rest "
-            "services are retired. Refreshed twice daily, 11:00 and 23:00 CET."
+            "services are retired. Refreshed twice daily, 11:00 and 23:00 CET. "
+            "SES by occupation is ISCO major group and mean only (no median), 2022 "
+            "(earn_ses22_14); read non-euro countries with unit=NAC, never EUR."
         ),
         verified=True,
     ),
@@ -979,7 +992,7 @@ MULTILATERAL = [
         base_url="https://sdmx.ilo.org/rest",
         protocol=Protocol.SDMX,
         auth=Auth.NONE,
-        coverage=("labour", "employment", "wages", "hours", "informality"),
+        coverage=("labour", "employment", "wages", "hours", "informality", "occupation wages"),
         gotchas=(
             "Dataflows follow ILO,DF_{indicator}. Wrong key dimensions return HTTP 422 "
             "rather than an empty result, which is unusually helpful. Content "
@@ -992,7 +1005,9 @@ MULTILATERAL = [
             "multi-country CSV queries silently drop the NOTE_* annotation columns "
             "that single-country queries include. "
             "Minimum wage lives in DF_EAR_INEE_CUR_NB (LCU/PPP/USD variants), not "
-            "under an EAR_4MMN id."
+            "under an EAR_4MMN id. "
+            "ILOSTAT occupation earnings are ISCO major group; median in EHRM/EMTM "
+            "(hourly/monthly; mean in EHRA). Read CUR_TYPE_LCU, never the USD series."
         ),
         verified=True,
     ),

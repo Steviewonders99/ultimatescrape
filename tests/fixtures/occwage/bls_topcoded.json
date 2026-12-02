@@ -1,0 +1,118 @@
+{
+ "status": "REQUEST_SUCCEEDED",
+ "responseTime": 74,
+ "message": [],
+ "Results": {
+  "series": [
+   {
+    "seriesID": "OEUN000000000000029121103",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "#",
+      "footnotes": [
+       {
+        "code": "5",
+        "text": "This wage is equal to or greater than $115.00 per hour or $239,200 per year."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUN000000000000029121104",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "#",
+      "footnotes": [
+       {
+        "code": "5",
+        "text": "This wage is equal to or greater than $115.00 per hour or $239,200 per year."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUN000000000000029121108",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "#",
+      "footnotes": [
+       {
+        "code": "5",
+        "text": "This wage is equal to or greater than $115.00 per hour or $239,200 per year."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUN000000000000029121109",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "#",
+      "footnotes": [
+       {
+        "code": "5",
+        "text": "This wage is equal to or greater than $115.00 per hour or $239,200 per year."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUN000000000000029121113",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "#",
+      "footnotes": [
+       {
+        "code": "5",
+        "text": "This wage is equal to or greater than $115.00 per hour or $239,200 per year."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUN000000000000029121114",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "#",
+      "footnotes": [
+       {
+        "code": "5",
+        "text": "This wage is equal to or greater than $115.00 per hour or $239,200 per year."
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "_fixture": "SYNTHESIZED from the live 2026-12-02 SOC 29-1211 response shape: values replaced by '#'. Live 2025 data for 29-1211 is NOT top-coded (median 188.22/hr)."
+}

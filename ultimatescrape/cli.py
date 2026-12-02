@@ -10,6 +10,7 @@ uscrape benchmark --crawl-only           competitor funnel/SEO/AEO evidence craw
 uscrape resume <run_id>                 finish an interrupted run
 uscrape sources [--protocol pxweb]      browse the statistics-API catalog
 uscrape census --vars B01003_001E       query the US Census directly
+uscrape occwage --soc 27-4021           official occupation wages (BLS / Eurostat / ILO)
 """
 
 from __future__ import annotations
@@ -722,6 +723,91 @@ def minwage(
         )
         if out:
             payload = {"countries": rows, "local": local_rows}
+            out.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+            console.print(f"wrote {out}")
+
+    asyncio.run(main())
+
+
+@app.command()
+def occwage(
+    soc: str | None = typer.Option(None, "--soc", help="US SOC 2018 code, e.g. 27-4021 (BLS OEWS)"),
+    state: str | None = typer.Option(None, "--state", help="US state FIPS, e.g. 06"),
+    metro: str | None = typer.Option(None, "--metro", help="US metro CBSA, e.g. 31080"),
+    isco: str | None = typer.Option(None, "--isco", help="ISCO-08 code, e.g. 2643"),
+    country: str | None = typer.Option(
+        None, "--country", "-c", help="ISO2/ISO3 for --isco (Eurostat SES + ILOSTAT)"
+    ),
+    no_cache: bool = typer.Option(False, "--no-cache", help="Skip the BLS disk cache"),
+    out: Path | None = typer.Option(None, "--out", "-o"),
+) -> None:
+    """Official occupation wages: BLS OEWS (US, by SOC) or Eurostat SES + ILOSTAT
+    (by ISCO, broad job group only).
+
+    uscrape occwage --soc 27-4021 [--state 06 | --metro 31080]
+    uscrape occwage --isco 2643 --country DE
+    """
+    from dataclasses import asdict
+
+    from .sources.occwage import (
+        OccWageClient,
+        OccWageError,
+        metro_area_code,
+        state_area_code,
+    )
+
+    if bool(soc) == bool(isco):
+        raise typer.BadParameter("give exactly one of --soc or --isco")
+    if state and metro:
+        raise typer.BadParameter("give --state or --metro, not both")
+    if isco and not country:
+        raise typer.BadParameter("--isco needs --country")
+
+    async def main() -> None:
+        cache = None if no_cache else Path("~/.cache/ultimatescrape/occwage").expanduser()
+        rows = []
+        errors: list[str] = []
+        async with OccWageClient(cache_dir=cache) as client:
+            if soc:
+                if state:
+                    level, code = "state", state_area_code(state)
+                elif metro:
+                    level, code = "metro", metro_area_code(metro)
+                else:
+                    level, code = "national", "0000000"
+                try:
+                    rows += await client.bls_oews(soc, area_level=level, area_code=code)
+                except OccWageError as exc:
+                    errors.append(f"bls_oews: {exc}")
+            else:
+                c2 = country.strip().upper()
+                if len(c2) == 2:
+                    try:
+                        rows += await client.eurostat_ses(isco, c2)
+                    except OccWageError as exc:
+                        errors.append(f"eurostat_ses: {exc}")
+                try:
+                    rows += await client.ilostat_earnings(isco, country)
+                except OccWageError as exc:
+                    errors.append(f"ilostat: {exc}")
+
+        table = Table(show_header=True, header_style="bold")
+        for col in ("Source", "Code", "Level", "Area", "Stat", "Amount", "Unit", "Ref", "Series"):
+            table.add_column(col, justify="right" if col == "Amount" else "left")
+        for r in rows:
+            table.add_row(
+                r.source, r.code, r.code_level, r.area, r.stat, f"{r.amount:,.2f}",
+                f"{r.currency}/{r.period}", r.reference_period, r.series_id,
+            )
+        console.print(table)
+        for note in dict.fromkeys(r.note for r in rows if r.note):
+            console.print(f"[dim]{note}[/]")
+        for err in errors:
+            console.print(f"[yellow]{err}[/]")
+        if not rows and not errors:
+            console.print("[yellow]no published figure (see log for top-coded / missing)[/]")
+        if out:
+            payload = {"rows": [asdict(r) for r in rows], "errors": errors}
             out.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
             console.print(f"wrote {out}")
 

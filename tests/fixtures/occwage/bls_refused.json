@@ -1,0 +1,9 @@
+{
+ "_fixture": "SYNTHESIZED from BLS documented error shape (HTTP 200 + REQUEST_NOT_PROCESSED); not a live capture",
+ "status": "REQUEST_NOT_PROCESSED",
+ "responseTime": 12,
+ "message": [
+  "Request could not be serviced, as the daily threshold for total number of requests allocated to the user has been reached."
+ ],
+ "Results": {}
+}
