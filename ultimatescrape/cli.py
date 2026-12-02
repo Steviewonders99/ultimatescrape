@@ -734,7 +734,7 @@ def occwage(
     soc: str | None = typer.Option(None, "--soc", help="US SOC 2018 code, e.g. 27-4021 (BLS OEWS)"),
     state: str | None = typer.Option(None, "--state", help="US state FIPS, e.g. 06"),
     metro: str | None = typer.Option(None, "--metro", help="US metro CBSA, e.g. 31080"),
-    isco: str | None = typer.Option(None, "--isco", help="ISCO-08 code, e.g. 2643"),
+    isco: str | None = typer.Option(None, "--isco", help="ISCO-08 code, e.g. 2643, or TOTAL for all occupations"),
     country: str | None = typer.Option(
         None, "--country", "-c", help="ISO2/ISO3 for --isco (Eurostat SES + ILOSTAT)"
     ),

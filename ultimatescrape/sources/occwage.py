@@ -121,7 +121,7 @@ class OccWage:
     source: str  # "bls_oews" | "eurostat_ses" | "ilostat"
     code_system: str  # "SOC2018" | "ISCO08"
     code: str
-    code_level: str  # "detailed" | "major_group"
+    code_level: str  # "detailed" | "major_group" | "total" (all occupations)
     area: str
     area_level: str  # "national" | "state" | "metro"
     stat: str  # "median" | "p75" | "mean"
@@ -189,6 +189,20 @@ def isco_major(isco: str) -> str:
     if not i or not i.isdigit():
         raise ValueError(f"ISCO-08 code must be digits, got {isco!r}")
     return i[0]
+
+
+#: Label for the all-occupations total ("area typical pay (all jobs)").
+ALL_OCCUPATIONS_LABEL = "all occupations (total)"
+
+
+def _is_total(isco: str) -> bool:
+    return isco.strip().upper().removeprefix("OC") == "TOTAL"
+
+
+def _isco_group(isco: str) -> tuple[str, str]:
+    """``(code, code_level)``: ``("TOTAL", "total")`` for all occupations, else the
+    ISCO-08 major group, e.g. ``("2", "major_group")``."""
+    return ("TOTAL", "total") if _is_total(isco) else (isco_major(isco), "major_group")
 
 
 def _eur_conversion_note(geo: str, unit: str, reference_year: str) -> str:
@@ -399,8 +413,10 @@ class OccWageClient:
     # ── Eurostat SES ─────────────────────────────────────────────────────────
 
     async def eurostat_ses(self, isco: str, geo: str) -> list[OccWage]:
-        """SES 2022 mean hourly earnings for the ISCO major group of ``isco``."""
-        major = isco_major(isco)
+        """SES 2022 mean hourly earnings for the ISCO major group of ``isco``, or for all
+        occupations when ``isco`` is ``"TOTAL"`` (Eurostat ``isco08=TOTAL``)."""
+        major, level = _isco_group(isco)
+        isco_param = "TOTAL" if level == "total" else f"OC{major}"
         g = geo.strip().upper()
         if g == "GR":
             g = "EL"
@@ -413,7 +429,7 @@ class OccWageClient:
                 f"no national currency known for Eurostat geo {g!r}; refusing to guess"
             )
         params = {
-            "geo": g, "isco08": f"OC{major}", "sex": "T", "age": "TOTAL",
+            "geo": g, "isco08": isco_param, "sex": "T", "age": "TOTAL",
             "sizeclas": "GE10", "indic_se": "ERN", "unit": unit,
         }
         url = f"{EUROSTAT_URL}/{SES_DATASET}"
@@ -422,7 +438,7 @@ class OccWageClient:
         except httpx.HTTPError as exc:
             raise OccWageError(f"Eurostat request failed: {type(exc).__name__}") from exc
         if resp.status_code == 404:
-            log.warning("Eurostat %s %s OC%s: no data", SES_DATASET, g, major)
+            log.warning("Eurostat %s %s %s: no data", SES_DATASET, g, isco_param)
             return []
         if resp.status_code != 200:
             raise OccWageError(f"Eurostat HTTP {resp.status_code}: {resp.text[:200]}")
@@ -436,14 +452,19 @@ class OccWageClient:
         for r in _flatten_jsonstat(data):
             if r.get("unit_code") != unit or r.get("value") is None:
                 continue
-            group = r.get("isco08", f"OC{major}")
+            group = r.get("isco08", isco_param)
             ref = str(r.get("time_code") or r.get("time") or "")
+            what = (
+                f"{ALL_OCCUPATIONS_LABEL}: area typical pay, all jobs"
+                if level == "total"
+                else f"broad job group: ISCO-08 major group {major} ({group}), not occupation {isco}"
+            )
             rows.append(
                 OccWage(
                     source="eurostat_ses",
                     code_system="ISCO08",
                     code=major,
-                    code_level="major_group",
+                    code_level=level,
                     area=g,
                     area_level="national",
                     stat="mean",
@@ -455,12 +476,11 @@ class OccWageClient:
                     url=request_url,
                     request=f"GET {request_url}",
                     note=(
-                        f"broad job group: ISCO-08 major group {major} ({group}), "
-                        f"not occupation {isco}; mean gross hourly earnings (SES publishes "
+                        f"{what}; mean gross hourly earnings (SES publishes "
                         "no median by occupation); enterprises with 10+ employees"
                         + _eur_conversion_note(g, unit, ref)
                     ),
-                    series_id=f"{SES_DATASET}:A.T.ERN.TOTAL.GE10.OC{major}.{unit}.{g}",
+                    series_id=f"{SES_DATASET}:A.T.ERN.TOTAL.GE10.{isco_param}.{unit}.{g}",
                 )
             )
         return rows
@@ -492,8 +512,9 @@ class OccWageClient:
 
     async def ilostat_earnings(self, isco: str, iso3: str) -> list[OccWage]:
         """Latest median, then mean, hourly earnings in local currency for the
-        ISCO major group of ``isco``. Accepts ISO3, ISO2 or a locale."""
-        major = isco_major(isco)
+        ISCO major group of ``isco``, or for all occupations when ``isco`` is ``"TOTAL"``
+        (ILOSTAT ``OCU_ISCO08_TOTAL``). Accepts ISO3, ISO2 or a locale."""
+        major, level = _isco_group(isco)
         country = to_iso3(iso3)
         key = f"{country}.A..SEX_T.OCU_ISCO08_{major}.CUR_TYPE_LCU"
         rows: list[OccWage] = []
@@ -510,7 +531,9 @@ class OccWageClient:
                 continue
             group = rec.get("Occupation") or f"ISCO-08 major group {major}"
             extras = [
-                f"broad job group: {group}, not occupation {isco}",
+                f"{ALL_OCCUPATIONS_LABEL}: area typical pay, all jobs"
+                if level == "total"
+                else f"broad job group: {group}, not occupation {isco}",
                 "average" if stat == "mean" else "median",
                 "hourly earnings of employees",
             ]
@@ -523,7 +546,7 @@ class OccWageClient:
                     source="ilostat",
                     code_system="ISCO08",
                     code=major,
-                    code_level="major_group",
+                    code_level=level,
                     area=country,
                     area_level="national",
                     stat=stat,

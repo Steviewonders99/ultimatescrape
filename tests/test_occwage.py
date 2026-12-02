@@ -296,6 +296,57 @@ async def test_ilostat_accepts_iso2():
     assert rows and "/BRA.A." in str(seen[0].url)
 
 
+# ── All occupations (total): "area typical pay (all jobs)" ─────────────────
+
+
+async def test_eurostat_all_occupations_total():
+    seen: list[httpx.Request] = []
+    async with _client("eurostat_ses_de_total.json", seen) as client:
+        rows = await client.eurostat_ses("TOTAL", "DE")
+    r = rows[0]
+    assert seen[0].url.params["isco08"] == "TOTAL"
+    assert (r.code, r.code_level, r.stat, r.period) == ("TOTAL", "total", "mean", "hour")
+    assert (r.amount, r.currency, r.reference_period) == (22.23, "EUR", "2022")
+    assert r.note.startswith("all occupations (total)")
+    assert "broad job group" not in r.note and "not occupation" not in r.note
+    assert r.series_id.endswith(".TOTAL.EUR.DE")
+
+
+async def test_ilostat_all_occupations_total():
+    seen: list[httpx.Request] = []
+    async with _client(
+        "ilostat_bra_total_median.csv|ilostat_bra_total_mean.csv", seen
+    ) as client:
+        rows = await client.ilostat_earnings("total", "BRA")
+    assert all("OCU_ISCO08_TOTAL" in str(req.url) for req in seen)
+    med, mean = rows
+    assert (med.stat, med.amount, med.currency, med.reference_period) == ("median", 13.112, "BRL", "2025")
+    assert (mean.stat, mean.amount) == ("mean", 20.973)
+    for r in rows:
+        assert (r.code, r.code_level) == ("TOTAL", "total")
+        assert r.note.startswith("all occupations (total)") and "broad job group" not in r.note
+    assert med.series_id == f"{ILO_MEDIAN_HOURLY}/BRA.A..SEX_T.OCU_ISCO08_TOTAL.CUR_TYPE_LCU"
+
+
+@pytest.mark.parametrize("code", ["TOTAL", "total", "OCTOTAL", " Total "])
+async def test_total_spellings_accepted(code):
+    seen: list[httpx.Request] = []
+    async with _client("eurostat_ses_de_total.json", seen) as client:
+        await client.eurostat_ses(code, "DE")
+    assert seen[0].url.params["isco08"] == "TOTAL"
+
+
+async def test_major_group_still_labelled_broad_job_group():
+    async with _client("eurostat_ses_de_oc2.json") as client:
+        rows = await client.eurostat_ses("2", "DE")
+    assert rows[0].code_level == "major_group" and "broad job group" in rows[0].note
+
+
+def test_isco_major_still_rejects_total():
+    with pytest.raises(ValueError):
+        isco_major("TOTAL")
+
+
 def test_occwage_is_frozen():
     w = OccWage(
         source="bls_oews", code_system="SOC2018", code="27-4021", code_level="detailed",
