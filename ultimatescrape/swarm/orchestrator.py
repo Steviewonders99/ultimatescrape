@@ -30,6 +30,7 @@ from typing import Any
 
 from ..config import settings
 from ..fetch.http import Fetcher
+from ..fetch.politeness import unwrap_redirect
 from ..llm.budget import BudgetExceeded, Ledger
 from ..llm.client import KimiClient, LLMError
 from ..llm.json_util import JsonRecoveryError, coerce_dict
@@ -51,6 +52,32 @@ def _is_dead(status: object) -> bool:
     """A URL that does not resolve: 404, 410 or an invalid URL. A timeout, a network error or a 5xx is
     ``unchecked`` (see ``_is_unchecked``), and blocked_401/403/429 is not dead either: the page may exist."""
     return str(status or "") in _DEAD_LABELS
+
+
+#: Statuses that mean "this client may not read the page" (public-only runs count them as blocked).
+_BLOCKED_HTTP = frozenset({401, 403, 429})
+#: Phrases of bot-check and access-block interstitials, matched in the page head only, so an article
+#: that merely discusses captchas further down is not mistaken for one.
+_CAPTCHA_MARKERS = (
+    "verify you are a human", "verify you are human", "are you a robot", "are you human",
+    "complete the security check", "please complete the captcha", "captcha",
+    "please enable js and disable any ad blocker", "attention required! | cloudflare",
+    "access to this page has been denied", "access denied", "just a moment...",
+    "unusual traffic from your computer",
+)
+
+
+def _blocked_page(res) -> bool:
+    """A 401/403/429 answer, or a page whose head reads like a captcha or access block."""
+    if getattr(res, "status", None) in _BLOCKED_HTTP:
+        return True
+    doc = getattr(res, "doc", None)
+    if doc is None:
+        return False
+    head = " ".join(
+        str(part or "") for part in (getattr(doc, "title", ""), (doc.text or doc.markdown or "")[:600])
+    ).lower()
+    return any(marker in head for marker in _CAPTCHA_MARKERS)
 
 
 def _is_unchecked(status: object) -> bool:
@@ -174,6 +201,8 @@ class Swarm:
         self.progress = progress or (lambda event, data: None)
         self._pages: dict[str, str | None] = {}
         self._page_stats: dict[str, int] = {}
+        #: Set from ``spec.public_only`` at the start of each run.
+        self._public_only = False
         self._url_counts: dict[str, int] = {}
         self._verifier_failures = 0
 
@@ -219,6 +248,7 @@ class Swarm:
 
         store = self.store or RunStore.create(spec.topic)
         self.store = store
+        self._public_only = spec.public_only
         store.write_manifest(
             topic=spec.topic, spec=spec.as_dict(), status="running", started_at=utcnow()
         )
@@ -336,6 +366,7 @@ class Swarm:
             ),
             "pages_fetched": self._page_stats.get("fetched", 0),
             "pages_readable": self._page_stats.get("readable", 0),
+            "pages_blocked": self._page_stats.get("blocked", 0),
             "round2_units": round2_units,
             "elapsed_s": round(time.monotonic() - started, 1),
             "aborted": aborted,
@@ -425,6 +456,7 @@ class Swarm:
                         "attempts": comp.attempts,
                         "reasoning_fallback": comp.used_reasoning_fallback,
                         "round": round_no,
+                        "retrieved": utcnow()[:10],
                     }
                 except BudgetExceeded:
                     raise
@@ -513,6 +545,13 @@ class Swarm:
                 if isinstance(item, dict):
                     record = {
                         **item,
+                        # Public-only research: the date the agent read the page, stamped by
+                        # the run (never the model's word); a resumed unit keeps its own date.
+                        **(
+                            {"retrieved": meta.get("retrieved") or utcnow()[:10]}
+                            if spec.public_only
+                            else {}
+                        ),
                         "_agent": agent,
                         "_target": meta.get("target"),
                         "_dimension": meta.get("dimension"),
@@ -541,7 +580,10 @@ class Swarm:
             return
 
         log.info("validating %d claimed URLs", len(urls))
-        statuses = await self.fetcher.check_urls(sorted(urls))
+        if self._public_only:
+            statuses = await self.fetcher.check_urls(sorted(urls), public_only=True)
+        else:
+            statuses = await self.fetcher.check_urls(sorted(urls))
         dead = sum(1 for s in statuses.values() if _is_dead(s))
         for name, n in (getattr(self.fetcher, "url_check_counts", None) or {}).items():
             if name in ("retried", "recovered"):
@@ -721,8 +763,29 @@ class Swarm:
         todo = [u for u in dict.fromkeys(urls) if u not in self._pages]
         if not todo:
             return
+        # Public-only: a redirector is fetched at the target its query names (so robots is
+        # checked on the real host); an opaque shortener is blocked without a request.
+        target_of: dict[str, str] = {}
+        if self._public_only:
+            for url in todo:
+                target = unwrap_redirect(url)
+                if target is None:
+                    self._pages[url] = None
+                    self._page_stats["blocked"] = self._page_stats.get("blocked", 0) + 1
+                elif target != url:
+                    target_of[url] = target
+            todo = [u for u in todo if u not in self._pages]
+            if not todo:
+                return
+        source_of = {t: u for u, t in target_of.items()}
         try:
-            results = await self.fetcher.fetch_many(todo)
+            if self._public_only:
+                # HTTP only (robots respected, never a browser), one attempt per URL.
+                results = await self.fetcher.fetch_many(
+                    [target_of.get(u, u) for u in todo], retries=False
+                )
+            else:
+                results = await self.fetcher.fetch_many(todo)
         except BudgetExceeded:
             raise
         except Exception as exc:  # noqa: BLE001 - an unreadable page is a search-grounded check, not a failure
@@ -734,7 +797,12 @@ class Swarm:
                 body = res.doc.text or res.doc.markdown or ""
                 if len(body.split()) >= settings.verify_page_min_words:
                     text = body
-            self._pages[res.url] = text
+            if self._public_only and _blocked_page(res):
+                # Recorded once as not reachable; its URL is in self._pages, so no later
+                # round asks again, and a captcha page is never read as evidence.
+                text = None
+                self._page_stats["blocked"] = self._page_stats.get("blocked", 0) + 1
+            self._pages[source_of.get(res.url, res.url)] = text
         for url in todo:
             self._pages.setdefault(url, None)
         self._page_stats["fetched"] = self._page_stats.get("fetched", 0) + len(todo)

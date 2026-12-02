@@ -1,0 +1,109 @@
+{
+ "status": "REQUEST_SUCCEEDED",
+ "responseTime": 74,
+ "message": [],
+ "Results": {
+  "series": [
+   {
+    "seriesID": "OEUN000000000000025202103",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "-",
+      "footnotes": [
+       {
+        "code": "4",
+        "text": "Wages for some occupations that do not generally work year-round, full time, are reported either as hourly wages or annual salaries depending on how they are typically paid."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUN000000000000025202104",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "72650",
+      "footnotes": [
+       {}
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUN000000000000025202108",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "-",
+      "footnotes": [
+       {
+        "code": "4",
+        "text": "Wages for some occupations that do not generally work year-round, full time, are reported either as hourly wages or annual salaries depending on how they are typically paid."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUN000000000000025202109",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "-",
+      "footnotes": [
+       {
+        "code": "4",
+        "text": "Wages for some occupations that do not generally work year-round, full time, are reported either as hourly wages or annual salaries depending on how they are typically paid."
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUN000000000000025202113",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "63970",
+      "footnotes": [
+       {}
+      ]
+     }
+    ]
+   },
+   {
+    "seriesID": "OEUN000000000000025202114",
+    "data": [
+     {
+      "year": "2025",
+      "period": "A01",
+      "periodName": "Annual",
+      "latest": "true",
+      "value": "81450",
+      "footnotes": [
+       {}
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "_fixture": "LIVE recorded 2026-12-02: BLS v2 keyless POST, SOC 25-2021 national (hourly series '-', annual only)"
+}

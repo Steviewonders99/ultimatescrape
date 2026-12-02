@@ -29,7 +29,7 @@ import httpx
 
 from ..config import settings
 from .extract import Extracted, extract, now_iso
-from .politeness import HostGate, RobotsCache, host_of
+from .politeness import HostGate, RobotsCache, browser_allowed, host_of, unwrap_redirect
 
 log = logging.getLogger("uscrape.fetch")
 
@@ -126,8 +126,11 @@ class Fetcher:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def fetch(self, url: str) -> FetchResult:
+    async def fetch(self, url: str, *, retries: bool = True) -> FetchResult:
+        """``retries=False``: one attempt only, so a 401/403/429 or a failure is never asked
+        again (public-only salary research: a blocked page is recorded, not retried)."""
         started = time.monotonic()
+        max_attempts = settings.max_attempts if retries else 1
         result = FetchResult(url=url, ok=False)
 
         if self.respect_robots:
@@ -139,7 +142,7 @@ class Fetcher:
                 return result
 
         async with self._sem:
-            for attempt in range(1, settings.max_attempts + 1):
+            for attempt in range(1, max_attempts + 1):
                 result.attempts = attempt
                 try:
                     async with self._gate.slot(url):
@@ -148,7 +151,7 @@ class Fetcher:
                     result.final_url = str(resp.url)
                     result.content_type = (resp.headers.get("content-type") or "").split(";")[0]
 
-                    if resp.status_code in _RETRY_STATUS and attempt < settings.max_attempts:
+                    if resp.status_code in _RETRY_STATUS and attempt < max_attempts:
                         raise _Retryable(resp.status_code, resp.headers.get("retry-after"))
                     if resp.status_code >= 400:
                         result.error = f"HTTP {resp.status_code}"
@@ -180,7 +183,7 @@ class Fetcher:
                     await asyncio.sleep(wait)
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
                     result.error = f"{type(exc).__name__}: {exc}"
-                    if attempt < settings.max_attempts:
+                    if attempt < max_attempts:
                         await asyncio.sleep(min(2**attempt, 20))
                     else:
                         log.warning("[fetch] %s gave up: %s", url, result.error)
@@ -216,16 +219,21 @@ class Fetcher:
         *,
         deadline_s: float | None = None,
         on_result=None,
+        retries: bool = True,
     ) -> list[FetchResult]:
         """Fetch a batch, returning whatever finished when the deadline hits.
 
         ``on_result`` is awaited per completion, which is how the crawler
         checkpoints incrementally instead of losing everything on a crash.
+        ``retries=False`` makes one attempt per URL (see :meth:`fetch`).
         """
         todo = list(dict.fromkeys(urls))
         if not todo:
             return []
-        tasks = {asyncio.create_task(self.fetch(u)): u for u in todo}
+        tasks = {
+            asyncio.create_task(self.fetch(u) if retries else self.fetch(u, retries=False)): u
+            for u in todo
+        }
         done_results: list[FetchResult] = []
 
         pending = set(tasks)
@@ -269,7 +277,7 @@ class Fetcher:
         by_url = {result.url: result for result in done_results}
         return [by_url[url] for url in todo if url in by_url]
 
-    async def check_urls(self, urls: Sequence[str]) -> dict[str, str]:
+    async def check_urls(self, urls: Sequence[str], *, public_only: bool = False) -> dict[str, str]:
         """Liveness pass over URLs an agent claimed exist.
 
         This is the single highest-value verification step in the whole system:
@@ -285,12 +293,38 @@ class Fetcher:
         (``url_check_retries``, a boolean); the whole retry pass is capped at ``url_check_retry_cap_s`` and
         a URL still pending then stays ``unchecked_timeout``. The counts of this call, all in URLs, are left
         in ``url_check_counts`` (checked, retried, recovered, unchecked).
+
+        ``public_only`` (salary research): a salary-host URL, or a redirector, is checked
+        against robots.txt first (always, whatever ``respect_robots`` says) and is never
+        retried. A redirector whose target is in its query is checked at that target; an
+        opaque shortener is ``blocked_redirector`` without a request, and a robots refusal
+        is ``blocked_robots``.
         """
+        todo = list(dict.fromkeys(urls))
+        statuses: dict[str, str] = {}
+        target_of: dict[str, str] = {}
+        no_retry: set[str] = set()
+        if public_only:
+            for url in todo:
+                if browser_allowed(url):
+                    continue
+                no_retry.add(url)
+                target = unwrap_redirect(url)
+                if target is None:
+                    statuses[url] = "blocked_redirector"
+                    continue
+                allowed, _delay = await self._robots.allowed(self._client, target, force=True)
+                if not allowed:
+                    statuses[url] = "blocked_robots"
+                    continue
+                target_of[url] = target
+
         async def one(url: str, ranged: bool = True) -> tuple[str, str]:
             headers = {"Range": "bytes=0-2048"} if ranged else None
+            target = target_of.get(url, url)
             try:
-                async with self._gate.slot(url):
-                    async with self._client.stream("GET", url, timeout=12.0, headers=headers) as resp:
+                async with self._gate.slot(target):
+                    async with self._client.stream("GET", target, timeout=12.0, headers=headers) as resp:
                         code = resp.status_code   # status only; the body is never read
                 if code < 300:
                     return url, "ok"
@@ -315,9 +349,8 @@ class Fetcher:
             except Exception:  # noqa: BLE001
                 return url, "invalid"
 
-        todo = list(dict.fromkeys(urls))
-        statuses = dict(await asyncio.gather(*(one(u) for u in todo)))
-        again = [u for u in todo if statuses[u].startswith("unchecked")]
+        statuses.update(await asyncio.gather(*(one(u) for u in todo if u not in statuses)))
+        again = [u for u in todo if statuses[u].startswith("unchecked") and u not in no_retry]
         if again and bool(getattr(settings, "url_check_retries", True)):
             base = float(getattr(settings, "url_check_backoff_s", 2.0))
             await _backoff(base + random.random() * base)

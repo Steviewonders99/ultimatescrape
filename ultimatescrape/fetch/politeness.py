@@ -12,7 +12,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 from urllib.robotparser import RobotFileParser
 
 import httpx
@@ -24,6 +24,78 @@ log = logging.getLogger("uscrape.politeness")
 
 def host_of(url: str) -> str:
     return (urlparse(url).netloc or "").lower()
+
+
+#: Salary, job-board and freelance sites that never get a headless, undetected or
+#: Crawl4AI browser (DP-111, Steven's rule). They are read only through public pages
+#: the research engine reaches by search and its robots-respecting HTTP fetch; a
+#: blocked page is recorded as not reachable, never worked around.
+NO_BROWSER_HOSTS: frozenset[str] = frozenset({
+    "glassdoor.com", "indeed.com", "linkedin.com", "ziprecruiter.com", "salary.com",
+    "payscale.com", "levels.fyi", "upwork.com", "fiverr.com",
+})
+
+#: Brands blocked on any domain whose labels contain them (glassdoor.com.pe, indeed.com.pk,
+#: upwork.co.il, uk.indeed.com). "salary" and "levels" are ordinary words, so only their
+#: exact registrable domains are blocked.
+_NO_BROWSER_BRANDS = frozenset(h.split(".")[0] for h in NO_BROWSER_HOSTS) - {"salary", "levels"}
+
+#: Two-label public suffixes, enough to find a registrable domain without a
+#: public-suffix-list dependency.
+_TWO_LABEL_SUFFIXES = frozenset({
+    "co.uk", "org.uk", "com.au", "co.in", "com.br", "com.mx", "co.jp", "co.nz", "com.sg",
+    "co.za", "com.tr", "com.ar", "co.kr", "com.hk", "com.my", "com.ph", "co.id", "com.co",
+    "com.pe", "com.pk", "co.il",
+})
+
+#: Opaque link shorteners: the target is unknown without following them, so they are
+#: blocked wherever a salary-host rule applies.
+REDIRECTOR_HOSTS: frozenset[str] = frozenset({
+    "t.co", "bit.ly", "lnkd.in", "goo.gl", "tinyurl.com", "ow.ly", "buff.ly", "rebrand.ly",
+})
+
+
+def registrable_domain(host: str) -> str:
+    """``uk.indeed.com`` -> ``indeed.com``; ``www.glassdoor.co.uk`` -> ``glassdoor.co.uk``."""
+    labels = host.lower().split(":", 1)[0].strip(".").split(".")
+    if len(labels) >= 3 and ".".join(labels[-2:]) in _TWO_LABEL_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def unwrap_redirect(url: str, _depth: int = 0) -> str | None:
+    """The URL a redirector points at, read without a request.
+
+    A URL whose query carries another URL (``google.com/url?q=...``, tracking links)
+    resolves to that URL, recursively. An opaque shortener (t.co, bit.ly, lnkd.in)
+    returns None: its target cannot be known safely. Anything else returns itself.
+    """
+    if _depth > 5:
+        return None
+    host = host_of(url).split(":", 1)[0].removeprefix("www.")
+    if host in REDIRECTOR_HOSTS:
+        return None
+    for _key, value in parse_qsl(urlparse(url).query, keep_blank_values=False):
+        if value.startswith(("http://", "https://")):
+            return unwrap_redirect(value, _depth + 1)
+    return url
+
+
+def is_salary_host(url: str) -> bool:
+    """True when the URL's host is a salary, job-board or freelance site (any country)."""
+    host = host_of(url).split(":", 1)[0]
+    domain = registrable_domain(host)
+    labels = set(host.split("."))
+    return domain in NO_BROWSER_HOSTS or bool(labels & _NO_BROWSER_BRANDS)
+
+
+def browser_allowed(url: str) -> bool:
+    """False for a salary host, a redirector into one, or an opaque shortener; True elsewhere.
+
+    HTTP fetching is unaffected; this gates the headless, undetected and Crawl4AI tiers.
+    """
+    target = unwrap_redirect(url)
+    return target is not None and not is_salary_host(target)
 
 
 @dataclass
@@ -129,9 +201,12 @@ class RobotsCache:
             self._cache[host] = parser
             return parser
 
-    async def allowed(self, client: httpx.AsyncClient, url: str) -> tuple[bool, float | None]:
-        """Returns ``(allowed, crawl_delay_seconds)``."""
-        if not settings.respect_robots:
+    async def allowed(
+        self, client: httpx.AsyncClient, url: str, *, force: bool = False
+    ) -> tuple[bool, float | None]:
+        """Returns ``(allowed, crawl_delay_seconds)``. ``force`` checks robots.txt even when
+        ``respect_robots`` is off (public-only salary runs always honour it)."""
+        if not settings.respect_robots and not force:
             return True, None
         parser = await self._load(client, url)
         if parser is None:
