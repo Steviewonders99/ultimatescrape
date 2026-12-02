@@ -39,15 +39,29 @@ def normalize_url(url: str) -> str:
     return f"{host}{path}"
 
 
+_URL_FIELDS = ("url", "website", "linkedin", "source_url")
+
+
+def _norm_field(field: str, value: Any) -> str:
+    return normalize_url(str(value)) if field in _URL_FIELDS else normalize(value)
+
+
 def dedupe_key(item: dict, fields: Sequence[str]) -> str:
+    """The first non-empty field's normalised value.
+
+    A composite field ``"url+stat+period+place"`` keys on all its parts together, and
+    applies when its first part is set: several figures from one page (its median, its
+    p10 and its p90) stay separate records instead of merging into one "corroborated" one.
+    """
     for field in fields:
+        if "+" in field:
+            parts = field.split("+")
+            if not item.get(parts[0]):
+                continue
+            return "|".join(_norm_field(p, item.get(p) or "") for p in parts)
         value = item.get(field)
         if value:
-            return (
-                normalize_url(str(value))
-                if field in ("url", "website", "linkedin", "source_url")
-                else normalize(value)
-            )
+            return _norm_field(field, value)
     return normalize(str(sorted(item.items()))[:200])
 
 

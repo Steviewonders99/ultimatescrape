@@ -29,7 +29,7 @@ import httpx
 
 from ..config import settings
 from .extract import Extracted, extract, now_iso
-from .politeness import HostGate, RobotsCache, host_of
+from .politeness import HostGate, RobotsCache, browser_allowed, host_of, unwrap_redirect
 
 log = logging.getLogger("uscrape.fetch")
 
@@ -277,7 +277,7 @@ class Fetcher:
         by_url = {result.url: result for result in done_results}
         return [by_url[url] for url in todo if url in by_url]
 
-    async def check_urls(self, urls: Sequence[str]) -> dict[str, str]:
+    async def check_urls(self, urls: Sequence[str], *, public_only: bool = False) -> dict[str, str]:
         """Liveness pass over URLs an agent claimed exist.
 
         This is the single highest-value verification step in the whole system:
@@ -293,12 +293,38 @@ class Fetcher:
         (``url_check_retries``, a boolean); the whole retry pass is capped at ``url_check_retry_cap_s`` and
         a URL still pending then stays ``unchecked_timeout``. The counts of this call, all in URLs, are left
         in ``url_check_counts`` (checked, retried, recovered, unchecked).
+
+        ``public_only`` (salary research): a salary-host URL, or a redirector, is checked
+        against robots.txt first (always, whatever ``respect_robots`` says) and is never
+        retried. A redirector whose target is in its query is checked at that target; an
+        opaque shortener is ``blocked_redirector`` without a request, and a robots refusal
+        is ``blocked_robots``.
         """
+        todo = list(dict.fromkeys(urls))
+        statuses: dict[str, str] = {}
+        target_of: dict[str, str] = {}
+        no_retry: set[str] = set()
+        if public_only:
+            for url in todo:
+                if browser_allowed(url):
+                    continue
+                no_retry.add(url)
+                target = unwrap_redirect(url)
+                if target is None:
+                    statuses[url] = "blocked_redirector"
+                    continue
+                allowed, _delay = await self._robots.allowed(self._client, target, force=True)
+                if not allowed:
+                    statuses[url] = "blocked_robots"
+                    continue
+                target_of[url] = target
+
         async def one(url: str, ranged: bool = True) -> tuple[str, str]:
             headers = {"Range": "bytes=0-2048"} if ranged else None
+            target = target_of.get(url, url)
             try:
-                async with self._gate.slot(url):
-                    async with self._client.stream("GET", url, timeout=12.0, headers=headers) as resp:
+                async with self._gate.slot(target):
+                    async with self._client.stream("GET", target, timeout=12.0, headers=headers) as resp:
                         code = resp.status_code   # status only; the body is never read
                 if code < 300:
                     return url, "ok"
@@ -323,9 +349,8 @@ class Fetcher:
             except Exception:  # noqa: BLE001
                 return url, "invalid"
 
-        todo = list(dict.fromkeys(urls))
-        statuses = dict(await asyncio.gather(*(one(u) for u in todo)))
-        again = [u for u in todo if statuses[u].startswith("unchecked")]
+        statuses.update(await asyncio.gather(*(one(u) for u in todo if u not in statuses)))
+        again = [u for u in todo if statuses[u].startswith("unchecked") and u not in no_retry]
         if again and bool(getattr(settings, "url_check_retries", True)):
             base = float(getattr(settings, "url_check_backoff_s", 2.0))
             await _backoff(base + random.random() * base)

@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from ultimatescrape.sources.minwage import (
     _LOCAL_PATH,
     HOURS_PER_MONTH,
     NO_STATUTORY,
     MinWageClient,
+    NeedsRegion,
     local_rates,
     most_local,
     to_iso3,
@@ -103,16 +106,66 @@ def test_california_row_is_2026_not_stale():
 
 
 def test_most_local_unknown_city_falls_back_to_state_then_national():
-    rows = most_local("USA", "Santa Monica", "California")
+    rows = most_local("USA", "Fresno", "California")
     assert [r["scope"] for r in rows] == ["state", "national"]
     # The fallback can understate the floor, so it says so.
-    assert "Santa Monica" in rows[0]["caveat"] and "caveat" not in rows[1]
+    assert "Fresno" in rows[0]["caveat"] and "caveat" not in rows[1]
 
 
 def test_most_local_city_without_region_brings_its_state():
     rows = most_local("USA", "Culver City", None)
     assert [r["region"] for r in rows] == ["Culver City", "California", "Federal floor"]
     assert "caveat" not in rows[0]
+
+
+def test_most_local_strips_country_suffix():
+    rows = most_local("USA", "Culver City, US", None)
+    assert rows[0]["region"] == "Culver City" and rows[0]["rate"] == 16.9
+    assert most_local("USA", "Culver City, CA, USA", None)[0]["region"] == "Culver City"
+
+
+def test_most_local_expands_state_abbreviations():
+    rows = most_local("US", "los angeles", "CA")
+    assert [r["region"] for r in rows] == ["Los Angeles", "California", "Federal floor"]
+    assert rows[0]["rate"] == 18.42
+    assert most_local("USA", "Seattle", "WA")[0]["region"] == "Washington state"
+
+
+def test_most_local_unknown_us_city_without_region_needs_region():
+    with pytest.raises(NeedsRegion, match="needs region"):
+        most_local("USA", "Fresno", None)
+    with pytest.raises(NeedsRegion):
+        most_local("USA", "Fresno, US", None)
+
+
+def test_most_local_santa_monica_row():
+    rows = most_local("USA", "Santa Monica", None)
+    assert [r["region"] for r in rows][:2] == ["Santa Monica", "California"]
+    sm = rows[0]
+    assert (sm["rate"], sm["as_of"], sm["retrieved"]) == (18.47, "2026-07-01", "2026-12-02")
+    assert sm["source"] == "https://www.santamonica.gov/minimum-wage" and "$18.47" in sm["quote"]
+
+
+def test_unincorporated_la_county_matches_by_alias():
+    rows = most_local("USA", "unincorporated LA County", "CA")
+    assert rows[0]["scope"] == "county" and rows[0]["rate"] == 18.47
+    assert rows[0]["source"].startswith("https://dcba.lacounty.gov/")
+
+
+def test_nearby_higher_ordinances_never_become_culver_city_floor():
+    rows = most_local("USA", "Culver City", "CA")
+    assert [r["region"] for r in rows] == ["Culver City", "California", "Federal floor"]
+    assert max(r["rate"] for r in rows) == 16.9
+    note = rows[0]["nearby_higher_ordinances"]
+    assert "Santa Monica" in note and "West Hollywood: not reachable" in note
+    assert "never its floor" in note
+
+
+def test_west_hollywood_unreachable_has_no_number():
+    data = json.loads(_LOCAL_PATH.read_text())
+    assert not [r for r in data["USA"] if r["region"] == "West Hollywood"]
+    weho = [r for r in data["_not_reachable"] if r["region"] == "West Hollywood"]
+    assert weho and "rate" not in weho[0] and "verify by hand" in weho[0]["status"]
 
 
 def test_most_local_no_place_no_region_is_national_only():

@@ -30,6 +30,7 @@ from typing import Any
 
 from ..config import settings
 from ..fetch.http import Fetcher
+from ..fetch.politeness import unwrap_redirect
 from ..llm.budget import BudgetExceeded, Ledger
 from ..llm.client import KimiClient, LLMError
 from ..llm.json_util import JsonRecoveryError, coerce_dict
@@ -455,6 +456,7 @@ class Swarm:
                         "attempts": comp.attempts,
                         "reasoning_fallback": comp.used_reasoning_fallback,
                         "round": round_no,
+                        "retrieved": utcnow()[:10],
                     }
                 except BudgetExceeded:
                     raise
@@ -543,6 +545,13 @@ class Swarm:
                 if isinstance(item, dict):
                     record = {
                         **item,
+                        # Public-only research: the date the agent read the page, stamped by
+                        # the run (never the model's word); a resumed unit keeps its own date.
+                        **(
+                            {"retrieved": meta.get("retrieved") or utcnow()[:10]}
+                            if spec.public_only
+                            else {}
+                        ),
                         "_agent": agent,
                         "_target": meta.get("target"),
                         "_dimension": meta.get("dimension"),
@@ -571,7 +580,10 @@ class Swarm:
             return
 
         log.info("validating %d claimed URLs", len(urls))
-        statuses = await self.fetcher.check_urls(sorted(urls))
+        if self._public_only:
+            statuses = await self.fetcher.check_urls(sorted(urls), public_only=True)
+        else:
+            statuses = await self.fetcher.check_urls(sorted(urls))
         dead = sum(1 for s in statuses.values() if _is_dead(s))
         for name, n in (getattr(self.fetcher, "url_check_counts", None) or {}).items():
             if name in ("retried", "recovered"):
@@ -751,10 +763,27 @@ class Swarm:
         todo = [u for u in dict.fromkeys(urls) if u not in self._pages]
         if not todo:
             return
+        # Public-only: a redirector is fetched at the target its query names (so robots is
+        # checked on the real host); an opaque shortener is blocked without a request.
+        target_of: dict[str, str] = {}
+        if self._public_only:
+            for url in todo:
+                target = unwrap_redirect(url)
+                if target is None:
+                    self._pages[url] = None
+                    self._page_stats["blocked"] = self._page_stats.get("blocked", 0) + 1
+                elif target != url:
+                    target_of[url] = target
+            todo = [u for u in todo if u not in self._pages]
+            if not todo:
+                return
+        source_of = {t: u for u, t in target_of.items()}
         try:
             if self._public_only:
                 # HTTP only (robots respected, never a browser), one attempt per URL.
-                results = await self.fetcher.fetch_many(todo, retries=False)
+                results = await self.fetcher.fetch_many(
+                    [target_of.get(u, u) for u in todo], retries=False
+                )
             else:
                 results = await self.fetcher.fetch_many(todo)
         except BudgetExceeded:
@@ -773,7 +802,7 @@ class Swarm:
                 # round asks again, and a captcha page is never read as evidence.
                 text = None
                 self._page_stats["blocked"] = self._page_stats.get("blocked", 0) + 1
-            self._pages[res.url] = text
+            self._pages[source_of.get(res.url, res.url)] = text
         for url in todo:
             self._pages.setdefault(url, None)
         self._page_stats["fetched"] = self._page_stats.get("fetched", 0) + len(todo)

@@ -118,36 +118,106 @@ def local_rates(iso3: str) -> list[dict]:
     return data.get(iso3, [])
 
 
+class NeedsRegion(ValueError):
+    """A US place with no curated city row and no state: the floor cannot be chosen.
+
+    Returning the federal floor here would quietly understate it (most US states and
+    many cities set higher rates), so the caller must name the state.
+    """
+
+
+#: US state abbreviations -> the region names the curated rows use.
+_US_STATES = {
+    "AL": "Alabama", "AK": "Alaska", "AZ": "Arizona", "AR": "Arkansas", "CA": "California",
+    "CO": "Colorado", "CT": "Connecticut", "DE": "Delaware", "DC": "District of Columbia",
+    "FL": "Florida", "GA": "Georgia", "HI": "Hawaii", "ID": "Idaho", "IL": "Illinois",
+    "IN": "Indiana", "IA": "Iowa", "KS": "Kansas", "KY": "Kentucky", "LA": "Louisiana",
+    "ME": "Maine", "MD": "Maryland", "MA": "Massachusetts", "MI": "Michigan",
+    "MN": "Minnesota", "MS": "Mississippi", "MO": "Missouri", "MT": "Montana",
+    "NE": "Nebraska", "NV": "Nevada", "NH": "New Hampshire", "NJ": "New Jersey",
+    "NM": "New Mexico", "NY": "New York", "NC": "North Carolina", "ND": "North Dakota",
+    "OH": "Ohio", "OK": "Oklahoma", "OR": "Oregon", "PA": "Pennsylvania",
+    "RI": "Rhode Island", "SC": "South Carolina", "SD": "South Dakota", "TN": "Tennessee",
+    "TX": "Texas", "UT": "Utah", "VT": "Vermont", "VA": "Virginia", "WA": "Washington",
+    "WV": "West Virginia", "WI": "Wisconsin", "WY": "Wyoming",
+}
+_US_STATE_NAMES = {name.lower() for name in _US_STATES.values()}
+#: Trailing place tokens that name the country, stripped from "Culver City, US".
+_COUNTRY_TOKENS = {"us", "usa", "u.s.", "u.s.a.", "united states", "united states of america"}
+
+
 def _norm(name: str | None) -> str:
-    return " ".join((name or "").lower().split())
+    text = " ".join((name or "").lower().split())
+    # The curated row says "Washington state"; WA and "Washington" mean the same region.
+    return "washington" if text == "washington state" else text
+
+
+def _us_region(region: str | None) -> str | None:
+    if not region:
+        return None
+    return _US_STATES.get(region.strip().upper(), region.strip())
+
+
+def _split_place(iso3: str, place: str | None) -> tuple[str | None, str | None]:
+    """"Culver City, CA, US" -> ("Culver City", "California"); country tokens dropped."""
+    if not place:
+        return None, None
+    parts = [p.strip() for p in place.split(",") if p.strip()]
+    while len(parts) > 1 and parts[-1].lower() in _COUNTRY_TOKENS:
+        parts.pop()
+    region = None
+    if iso3 == "USA" and len(parts) > 1:
+        tail = parts[-1]
+        if tail.upper() in _US_STATES or tail.lower() in _US_STATE_NAMES:
+            region = _us_region(tail)
+            parts.pop()
+    return (", ".join(parts) or None), region
+
+
+def _names(row: dict) -> set[str]:
+    return {_norm(row.get("region"))} | {_norm(a) for a in row.get("aliases") or ()}
 
 
 def most_local(iso3: str, place: str | None, region: str | None) -> list[dict]:
     """The curated rows that apply to a place, most local first.
 
-    Order: the city row (matched by case-insensitive name), then the state or
-    other sub-national row for ``region`` (or for the matched city's own
-    ``state`` when no region is given), then the national row. Rows are copies
-    that keep their ``source`` and ``as_of``; nothing is converted here.
+    Order: the city (or county) row matched by case-insensitive name or alias, then
+    the state or other sub-national row for ``region`` (or for the matched row's own
+    ``state`` when no region is given), then the national row. Rows are copies that
+    keep their ``source`` and ``as_of``; nothing is converted here.
 
-    A place with no curated city row falls back to the state rate, and the first
-    row returned says so in ``caveat``: several cities set a higher minimum than
-    their state, so the fallback can understate the floor.
+    ``place`` may carry a country suffix ("Culver City, US") or a state
+    ("Los Angeles, CA"); US state abbreviations are expanded. A US place with no
+    curated row and no state raises :class:`NeedsRegion` instead of returning the
+    federal floor. Any other uncurated place falls back to the wider rate, and the
+    first row says so in ``caveat``: a city ordinance may set a higher one.
     """
-    rows = local_rates(to_iso3(iso3))
+    iso3 = to_iso3(iso3)
+    rows = local_rates(iso3)
     if not rows:
         return []
+    place, place_region = _split_place(iso3, place)
+    if iso3 == "USA":
+        region = _us_region(region) or place_region
+    else:
+        region = region or place_region
     want_city = _norm(place)
+    want_state = _norm(region)
     city = [
         dict(r) for r in rows
-        if r.get("scope") == "city" and want_city and _norm(r.get("region")) == want_city
-        and (not region or not r.get("state") or _norm(r["state"]) == _norm(region))
+        if r.get("scope") in ("city", "county") and want_city and want_city in _names(r)
+        and (not want_state or not r.get("state") or _norm(r["state"]) == want_state)
     ]
-    want_region = _norm(region) or (_norm(city[0].get("state")) if city else "")
+    if want_city and not city and iso3 == "USA" and not want_state:
+        raise NeedsRegion(
+            f"needs region: no curated minimum-wage row for {place!r}; name its state "
+            "(the federal floor would understate most US places)"
+        )
+    want_region = want_state or (_norm(city[0].get("state")) if city else "")
     sub = [
         dict(r) for r in rows
-        if r.get("scope") not in ("city", "national") and want_region
-        and _norm(r.get("region")) == want_region
+        if r.get("scope") not in ("city", "county", "national") and want_region
+        and want_region in _names(r)
     ]
     national = [dict(r) for r in rows if r.get("scope") == "national"]
     out = city + sub + national

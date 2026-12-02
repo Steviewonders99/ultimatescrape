@@ -15,7 +15,8 @@ from ultimatescrape.config import settings
 from ultimatescrape.fetch import browser as browser_mod
 from ultimatescrape.fetch.extract import Extracted
 from ultimatescrape.fetch.http import Fetcher, FetchResult
-from ultimatescrape.fetch.politeness import NO_BROWSER_HOSTS, browser_allowed
+from ultimatescrape.fetch.politeness import NO_BROWSER_HOSTS, browser_allowed, unwrap_redirect
+from ultimatescrape.swarm.merge import merge_findings
 from ultimatescrape.swarm.orchestrator import Swarm
 from ultimatescrape.swarm.recipes import (
     RECIPES,
@@ -147,6 +148,18 @@ def test_public_only_defaults_off():
         "https://www.levels.fyi/t/x",
         "https://www.fiverr.com/x",
         "https://hiringlab.indeed.com/x",
+        # country domains: any host label naming a salary-site brand
+        "https://www.glassdoor.com.pe/Sueldos/x",
+        "https://pk.indeed.com.pk/x",
+        "https://www.indeed.com.pk/x",
+        "https://www.upwork.co.il/x",
+        "https://indeed.example.org/x",
+        # redirectors: resolved where the target is in the query, otherwise blocked
+        "https://www.google.com/url?q=https://www.glassdoor.com/Salaries/x&sa=D",
+        "https://example.com/track?u=https%3A%2F%2Fuk.indeed.com%2Fcareer%2Fsalaries",
+        "https://t.co/abc123",
+        "https://bit.ly/abc",
+        "https://lnkd.in/xyz",
     ],
 )
 def test_browser_never_allowed_on_salary_hosts(url):
@@ -159,8 +172,8 @@ def test_browser_never_allowed_on_salary_hosts(url):
         "https://www.bls.gov/oes/",
         "https://example.com/",
         "https://notglassdoor.com/x",       # suffix match is on a label boundary
-        "https://indeed.example.org/x",
         "https://www.dir.ca.gov/dlse/faq_minimumwage.htm",
+        "https://www.google.com/url?q=https://www.bls.gov/oes/",
     ],
 )
 def test_browser_allowed_elsewhere(url):
@@ -277,3 +290,117 @@ async def test_legacy_fetch_unchanged_without_public_only(fake_fetcher):
     await orch._fetch_pages(["https://www.glassdoor.com/x"])
     assert "blocked" not in orch._page_stats
     assert "retries" not in fake_fetcher.kwargs[0]
+
+
+# ── review fixes: dedupe, redirects and robots in check_urls, retrieved stamp ──
+
+
+
+def test_unwrap_redirect():
+    assert unwrap_redirect("https://www.google.com/url?q=https://a.example/x&sa=D") == "https://a.example/x"
+    assert unwrap_redirect("https://t.co/abc") is None
+    assert unwrap_redirect("https://a.example/page?id=3") == "https://a.example/page?id=3"
+
+
+def _fig(stat, amount, *, period="year", place="Los Angeles, US", agent="a"):
+    return {"name": "Photographer", "url": "https://www.payscale.com/research/US/Job=Photographer",
+            "stat": stat, "amount": amount, "period": period, "place": place, "_agent": agent}
+
+
+def test_page_figures_stay_separate_records():
+    spec = salary_research("Photographers", ["Los Angeles, US"])
+    merged = merge_findings(
+        [_fig("median", 52000), _fig("p10", 31000), _fig("p90", 89000),
+         _fig("median", 25, period="hour"), _fig("median", 50000, place="California, US")],
+        dedupe_fields=spec.dedupe_fields,
+    )
+    assert len(merged) == 5
+    assert all(r["_corroborations"] == 1 for r in merged)
+
+
+def test_same_page_same_figure_still_merges():
+    spec = salary_research("Photographers", ["Los Angeles, US"])
+    merged = merge_findings(
+        [_fig("median", 52000, agent="a"), _fig("Median", 52000, agent="b")],
+        dedupe_fields=spec.dedupe_fields,
+    )
+    assert len(merged) == 1 and merged[0]["_corroborations"] == 2
+
+
+def test_composite_key_falls_back_without_url():
+    merged = merge_findings(
+        [{"name": "X", "stat": "median"}, {"name": "X", "stat": "p90"}],
+        dedupe_fields=("url+stat+period+place", "name"),
+    )
+    assert len(merged) == 1
+
+
+def test_contract_and_prompt_label_p10_p90():
+    assert "p10" in SALARY_CONTRACT and "p90" in SALARY_CONTRACT
+    for d in SALARY_DIMENSIONS:
+        assert "p10 or p90, never low or high" in d.prompt
+
+
+def _robots_wire(log, page_status=200):
+    def wire(request: httpx.Request) -> httpx.Response:
+        log.append(str(request.url))
+        if request.url.path == "/robots.txt":
+            if request.url.host.endswith("glassdoor.com"):
+                return httpx.Response(200, text="User-agent: *\nDisallow: /Salaries/\n")
+            return httpx.Response(404)
+        return httpx.Response(page_status)
+    return wire
+
+
+async def test_check_urls_public_only_honours_robots_for_salary_urls():
+    log: list[str] = []
+    fetcher = Fetcher(respect_robots=False)
+    fetcher._client = httpx.AsyncClient(transport=httpx.MockTransport(_robots_wire(log)))
+    async with fetcher:
+        out = await fetcher.check_urls(
+            ["https://www.glassdoor.com/Salaries/x", "https://t.co/abc",
+             "https://www.google.com/url?q=https://www.glassdoor.com/Salaries/y",
+             "https://www.bls.gov/oes/"],
+            public_only=True,
+        )
+    assert out["https://www.glassdoor.com/Salaries/x"] == "blocked_robots"
+    assert out["https://t.co/abc"] == "blocked_redirector"
+    assert out["https://www.google.com/url?q=https://www.glassdoor.com/Salaries/y"] == "blocked_robots"
+    assert out["https://www.bls.gov/oes/"] == "ok"
+    pages = [u for u in log if not u.endswith("/robots.txt")]
+    assert pages == ["https://www.bls.gov/oes/"]          # no salary page, no shortener requested
+
+
+async def test_check_urls_public_only_never_retries_salary_urls():
+    log: list[str] = []
+    fetcher = Fetcher(respect_robots=False)
+    fetcher._client = httpx.AsyncClient(transport=httpx.MockTransport(_robots_wire(log, 503)))
+    async with fetcher:
+        out = await fetcher.check_urls(["https://www.payscale.com/research/x"], public_only=True)
+    assert out["https://www.payscale.com/research/x"] == "unchecked_503"
+    assert [u for u in log if not u.endswith("/robots.txt")] == ["https://www.payscale.com/research/x"]
+    assert fetcher.url_check_counts["retried"] == 0
+
+
+async def test_public_only_fetch_blocks_shortener_and_unwraps_redirector():
+    words = " ".join(["salary"] * 400)
+    target = "https://a.example/pay"
+    fetcher = FakeFetcher({target: _page(target, "Median $23.00 per hour. " + words)})
+    orch = Swarm(fetcher=fetcher)
+    orch._public_only = True
+    wrapped = "https://www.google.com/url?q=" + target
+    await orch._fetch_pages(["https://bit.ly/x", wrapped])
+    assert orch._pages["https://bit.ly/x"] is None and orch._page_stats["blocked"] == 1
+    assert orch._pages[wrapped] is not None
+
+
+def test_collect_stamps_retrieved_on_public_only_runs():
+    units = [{"findings": [{"name": "x", "url": "https://a.example", "retrieved": "1999-01-01"}],
+              "_meta": {"target": "LA", "dimension": "salary_pages", "retrieved": "2026-12-02"}}]
+    spec = salary_research("Photographers", ["LA"])
+    assert Swarm._collect(spec, units)[0]["retrieved"] == "2026-12-02"
+    units[0]["_meta"].pop("retrieved")
+    stamped = Swarm._collect(spec, units)[0]["retrieved"]
+    assert len(stamped) == 10 and stamped != "1999-01-01"
+    legacy = SwarmSpec(topic="t", targets=[], dimensions=[], system_prompt="", output_contract="{}")
+    assert Swarm._collect(legacy, units)[0]["retrieved"] == "1999-01-01"

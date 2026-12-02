@@ -448,7 +448,7 @@ SALARY_CONTRACT = """{
       "amount": <number, exactly as the page states it, no currency symbol>,
       "currency": "<ISO 4217 code, e.g. USD, EUR, GBP>",
       "period": "<one of: hour|day|week|month|year|asset>",
-      "stat": "<one of: median|average|p25|p75|low|high|typical>",
+      "stat": "<one of: median|average|p10|p25|p75|p90|low|high|typical>",
       "sample_size": <integer the page states (e.g. "based on 1,234 salaries"), or null>,
       "as_of": "<the page's own date or update date, YYYY-MM or YYYY-MM-DD>",
       "place": "<the city, region or country the figure covers>",
@@ -475,6 +475,9 @@ _SALARY_RULES = (
     "figure into `quote`. A page you could not open, or that asks you to sign in, goes in "
     "`not_reachable`, not in findings. Never convert a figure between periods or currencies, "
     "never average pages together, and never estimate a figure a page does not state. "
+    "Label percentiles as the page does: a 10th or 90th percentile (PayScale shows these) is "
+    "p10 or p90, never low or high; use low and high only for a range the page itself gives. "
+    "Each figure on a page is its own finding. "
     "A figure without a URL and a date is not a finding."
 )
 
@@ -543,7 +546,9 @@ def salary_research(
         dimensions=SALARY_DIMENSIONS,
         system_prompt=RESEARCH_SYSTEM,
         output_contract=SALARY_CONTRACT,
-        dedupe_fields=("url", "name"),
+        # One record per page figure: a page's median, p10 and p90 never merge, and the
+        # same page seen twice is not counted as two sources for different figures.
+        dedupe_fields=("url+stat+period+place", "name"),
         url_fields=("url",),
         numeric_fields=("amount",),
         verifier_votes=verify,
