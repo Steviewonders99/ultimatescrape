@@ -10,11 +10,12 @@ from __future__ import annotations
 import json
 
 from ultimatescrape.sources.minwage import (
+    _LOCAL_PATH,
     HOURS_PER_MONTH,
     NO_STATUTORY,
     MinWageClient,
-    _LOCAL_PATH,
     local_rates,
+    most_local,
     to_iso3,
 )
 
@@ -66,3 +67,69 @@ def test_local_rows_carry_provenance():
 
 def test_local_rates_unknown_country_is_empty():
     assert local_rates("ZZZ") == []
+
+
+# ── DP-111: most-local curated rows (city > state > national) ────────────────
+
+
+def test_most_local_culver_city_first():
+    rows = most_local("USA", "Culver City", "California")
+    assert [r["scope"] for r in rows][:2] == ["city", "state"] and rows[0]["region"] == "Culver City"
+    assert all(r["source"].startswith("https://") and r["as_of"] for r in rows)
+
+
+def test_most_local_los_angeles_city_rate():
+    rows = most_local("USA", "los angeles", "california")
+    assert [r["scope"] for r in rows] == ["city", "state", "national"]
+    la, ca, fed = rows
+    assert (la["region"], la["rate"], la["as_of"]) == ("Los Angeles", 18.42, "2026-07-01")
+    assert la["source"].startswith("https://wagesla.lacity.gov")
+    assert (ca["region"], ca["rate"], ca["as_of"]) == ("California", 16.9, "2026-01-01")
+    assert ca["source"].startswith("https://www.dir.ca.gov/")
+    assert fed["region"] == "Federal floor"
+    for r in rows:
+        assert r["unit"] == "hour" and r["currency"] == "USD"
+
+
+def test_culver_city_uses_the_state_rate():
+    rows = most_local("USA", "Culver City", "California")
+    assert rows[0]["rate"] == rows[1]["rate"] == 16.9
+    assert rows[0]["as_of"] == "2026-01-01"
+
+
+def test_california_row_is_2026_not_stale():
+    ca = [r for r in local_rates("USA") if r["region"] == "California"]
+    assert len(ca) == 1 and ca[0]["rate"] == 16.9 and ca[0]["as_of"] == "2026-01-01"
+
+
+def test_most_local_unknown_city_falls_back_to_state_then_national():
+    rows = most_local("USA", "Santa Monica", "California")
+    assert [r["scope"] for r in rows] == ["state", "national"]
+    # The fallback can understate the floor, so it says so.
+    assert "Santa Monica" in rows[0]["caveat"] and "caveat" not in rows[1]
+
+
+def test_most_local_city_without_region_brings_its_state():
+    rows = most_local("USA", "Culver City", None)
+    assert [r["region"] for r in rows] == ["Culver City", "California", "Federal floor"]
+    assert "caveat" not in rows[0]
+
+
+def test_most_local_no_place_no_region_is_national_only():
+    assert [r["scope"] for r in most_local("USA", None, None)] == ["national"]
+
+
+def test_most_local_does_not_mix_other_states_or_cities():
+    rows = most_local("USA", "Los Angeles", "California")
+    regions = {r["region"] for r in rows}
+    assert not regions & {"New York City", "Washington state", "District of Columbia"}
+
+
+def test_most_local_unknown_country_is_empty():
+    assert most_local("ZZZ", "Anywhere", None) == []
+
+
+def test_most_local_returns_copies():
+    rows = most_local("USA", "Culver City", "California")
+    rows[0]["rate"] = 0
+    assert most_local("USA", "Culver City", "California")[0]["rate"] == 16.9

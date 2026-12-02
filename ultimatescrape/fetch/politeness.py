@@ -26,6 +26,42 @@ def host_of(url: str) -> str:
     return (urlparse(url).netloc or "").lower()
 
 
+#: Salary, job-board and freelance sites that never get a headless, undetected or
+#: Crawl4AI browser (DP-111, Steven's rule). They are read only through public pages
+#: the research engine reaches by search and its robots-respecting HTTP fetch; a
+#: blocked page is recorded as not reachable, never worked around.
+NO_BROWSER_HOSTS: frozenset[str] = frozenset({
+    "glassdoor.com", "indeed.com", "linkedin.com", "ziprecruiter.com", "salary.com",
+    "payscale.com", "levels.fyi", "upwork.com", "fiverr.com",
+})
+
+#: Brands whose country domains (glassdoor.co.uk, indeed.de) are blocked as well.
+#: "salary" and "levels" are ordinary words, so only their exact domains are.
+_NO_BROWSER_BRANDS = frozenset(h.split(".")[0] for h in NO_BROWSER_HOSTS) - {"salary", "levels"}
+
+#: Two-label public suffixes, enough to find the registrable domain of the country
+#: sites above without a public-suffix-list dependency.
+_TWO_LABEL_SUFFIXES = frozenset({
+    "co.uk", "org.uk", "com.au", "co.in", "com.br", "com.mx", "co.jp", "co.nz", "com.sg",
+    "co.za", "com.tr", "com.ar", "co.kr", "com.hk", "com.my", "com.ph", "co.id", "com.co",
+})
+
+
+def registrable_domain(host: str) -> str:
+    """``uk.indeed.com`` -> ``indeed.com``; ``www.glassdoor.co.uk`` -> ``glassdoor.co.uk``."""
+    labels = host.lower().split(":", 1)[0].strip(".").split(".")
+    if len(labels) >= 3 and ".".join(labels[-2:]) in _TWO_LABEL_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def browser_allowed(url: str) -> bool:
+    """False for any host under a ``NO_BROWSER_HOSTS`` registrable domain (or its brand's
+    country domains); True elsewhere. HTTP fetching is unaffected."""
+    domain = registrable_domain(host_of(url))
+    return domain not in NO_BROWSER_HOSTS and domain.split(".")[0] not in _NO_BROWSER_BRANDS
+
+
 @dataclass
 class _HostState:
     sem: asyncio.Semaphore

@@ -126,8 +126,11 @@ class Fetcher:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def fetch(self, url: str) -> FetchResult:
+    async def fetch(self, url: str, *, retries: bool = True) -> FetchResult:
+        """``retries=False``: one attempt only, so a 401/403/429 or a failure is never asked
+        again (public-only salary research: a blocked page is recorded, not retried)."""
         started = time.monotonic()
+        max_attempts = settings.max_attempts if retries else 1
         result = FetchResult(url=url, ok=False)
 
         if self.respect_robots:
@@ -139,7 +142,7 @@ class Fetcher:
                 return result
 
         async with self._sem:
-            for attempt in range(1, settings.max_attempts + 1):
+            for attempt in range(1, max_attempts + 1):
                 result.attempts = attempt
                 try:
                     async with self._gate.slot(url):
@@ -148,7 +151,7 @@ class Fetcher:
                     result.final_url = str(resp.url)
                     result.content_type = (resp.headers.get("content-type") or "").split(";")[0]
 
-                    if resp.status_code in _RETRY_STATUS and attempt < settings.max_attempts:
+                    if resp.status_code in _RETRY_STATUS and attempt < max_attempts:
                         raise _Retryable(resp.status_code, resp.headers.get("retry-after"))
                     if resp.status_code >= 400:
                         result.error = f"HTTP {resp.status_code}"
@@ -180,7 +183,7 @@ class Fetcher:
                     await asyncio.sleep(wait)
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
                     result.error = f"{type(exc).__name__}: {exc}"
-                    if attempt < settings.max_attempts:
+                    if attempt < max_attempts:
                         await asyncio.sleep(min(2**attempt, 20))
                     else:
                         log.warning("[fetch] %s gave up: %s", url, result.error)
@@ -216,16 +219,21 @@ class Fetcher:
         *,
         deadline_s: float | None = None,
         on_result=None,
+        retries: bool = True,
     ) -> list[FetchResult]:
         """Fetch a batch, returning whatever finished when the deadline hits.
 
         ``on_result`` is awaited per completion, which is how the crawler
         checkpoints incrementally instead of losing everything on a crash.
+        ``retries=False`` makes one attempt per URL (see :meth:`fetch`).
         """
         todo = list(dict.fromkeys(urls))
         if not todo:
             return []
-        tasks = {asyncio.create_task(self.fetch(u)): u for u in todo}
+        tasks = {
+            asyncio.create_task(self.fetch(u) if retries else self.fetch(u, retries=False)): u
+            for u in todo
+        }
         done_results: list[FetchResult] = []
 
         pending = set(tasks)

@@ -437,9 +437,126 @@ def competitor_benchmark(
     )
 
 
+# ── salary pages, freelance rates and participant incentives (DP-111) ─────────
+
+SALARY_CONTRACT = """{
+  "findings": [
+    {
+      "name": "<the role or task the figure is for, as the page names it>",
+      "source_name": "<the publisher, e.g. Glassdoor, Indeed, a professional association, a university IRB>",
+      "url": "<the public page you actually retrieved; never a search-results page>",
+      "amount": <number, exactly as the page states it, no currency symbol>,
+      "currency": "<ISO 4217 code, e.g. USD, EUR, GBP>",
+      "period": "<one of: hour|day|week|month|year|asset>",
+      "stat": "<one of: median|average|p25|p75|low|high|typical>",
+      "sample_size": <integer the page states (e.g. "based on 1,234 salaries"), or null>,
+      "as_of": "<the page's own date or update date, YYYY-MM or YYYY-MM-DD>",
+      "place": "<the city, region or country the figure covers>",
+      "kind": "<one of: job_board|freelance|incentive>",
+      "quote": "<the exact words on the page that state the figure>"
+    }
+  ],
+  "not_reachable": [
+    {"url": "<page that was blocked, demanded a login or showed a captcha>", "reason": "<blocked|login|captcha|paywall>"}
+  ]
+}"""
+
+#: Steven's collection rule, verbatim in every salary prompt.
+_PUBLIC_ONLY_RULE = (
+    "Use only publicly visible pages: do not log in, do not use cached copies behind a "
+    "sign-in, and skip any page that shows a captcha or access block. Report the figure "
+    "exactly as the page states it, with its period, the sample size if the page shows one, "
+    "and the page's date."
+)
+
+_SALARY_RULES = (
+    f"{_PUBLIC_ONLY_RULE}\n\n"
+    "Cite one page per figure, with its exact URL, and copy the sentence that states the "
+    "figure into `quote`. A page you could not open, or that asks you to sign in, goes in "
+    "`not_reachable`, not in findings. Never convert a figure between periods or currencies, "
+    "never average pages together, and never estimate a figure a page does not state. "
+    "A figure without a URL and a date is not a finding."
+)
+
+
+def _is_kind(kind: str):
+    return lambda target: target.context.get("kind") == kind
+
+
+SALARY_DIMENSIONS = [
+    Dimension(
+        "salary_pages",
+        "Find what employers pay {occupation} in {label}, from public salary pages: "
+        "Glassdoor, Indeed, PayScale, Salary.com and ZipRecruiter public salary pages for "
+        "this role and place, and Indeed Hiring Lab public posts on pay for this kind of work. "
+        "Prefer the page for the exact place; when only a wider area exists, say so in `place`. "
+        "Report each page's median or average, and its low and high or percentiles where shown, "
+        "as separate findings with kind job_board.\n\n" + _SALARY_RULES,
+        why="Market pay for the occupation as the public job boards publish it.",
+        activates_when=_is_kind("occupation"),
+    ),
+    Dimension(
+        "freelance_rates",
+        "Find what freelance {occupation} charge in {label}: public rate guides and rate "
+        "surveys from a professional association or trade body for this occupation, and a "
+        "freelance platform's public rate page (for example a 'how much does it cost to hire' "
+        "page). Report hourly, day or per-asset rates exactly as published, as separate "
+        "findings with kind freelance, and note what each rate covers.\n\n" + _SALARY_RULES,
+        why="Freelance rates bound what an expert expects per hour or per asset.",
+        activates_when=_is_kind("occupation"),
+    ),
+    Dimension(
+        "participant_incentives",
+        "Find what research participants are paid for studies like '{occupation}' in "
+        "{label}: published research-participant incentive guides (recruiting panels and "
+        "user-research platforms), and university or IRB guidance on participant payment. "
+        "Report each incentive with its period (per hour, per session or per asset) and the "
+        "session length the page states, as findings with kind incentive.\n\n" + _SALARY_RULES,
+        why="Participant studies are paid as incentives, not wages.",
+        activates_when=_is_kind("participant"),
+    ),
+]
+
+_SALARY_KINDS = ("occupation", "participant")
+
+
+def salary_research(
+    occupation: str, places: list[str], *, kind: str = "occupation", verify: int = 2
+) -> SwarmSpec:
+    """Public salary pages and freelance rates for an occupation in each place, or
+    participant incentives when ``kind="participant"``.
+
+    ``public_only`` keeps every page fetch on the robots-respecting HTTP tier with one
+    attempt; salary hosts never get a browser (``NO_BROWSER_HOSTS``). Verification is
+    search-grounded, so a salary site is never fetched in bulk to check a claim.
+    """
+    if kind not in _SALARY_KINDS:
+        raise ValueError(f"kind must be one of {_SALARY_KINDS}, not {kind!r}")
+    targets = [
+        Target(key=place, label=place, context={"occupation": occupation, "kind": kind, "place": place})
+        for place in places
+    ]
+    what = "participant incentives" if kind == "participant" else "pay and freelance rates"
+    return SwarmSpec(
+        topic=f"{occupation}: {what} in {', '.join(places[:5])}",
+        targets=targets,
+        dimensions=SALARY_DIMENSIONS,
+        system_prompt=RESEARCH_SYSTEM,
+        output_contract=SALARY_CONTRACT,
+        dedupe_fields=("url", "name"),
+        url_fields=("url",),
+        numeric_fields=("amount",),
+        verifier_votes=verify,
+        verify_mode="search",
+        public_only=True,
+        notes="Public pages only; a blocked or login page is recorded as not reachable.",
+    )
+
+
 RECIPES = {
     "company": company_research,
     "market": market_research,
     "vendor": vendor_sourcing,
     "benchmark": competitor_benchmark,
+    "salary": salary_research,
 }

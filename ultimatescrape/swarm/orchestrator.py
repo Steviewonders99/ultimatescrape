@@ -53,6 +53,32 @@ def _is_dead(status: object) -> bool:
     return str(status or "") in _DEAD_LABELS
 
 
+#: Statuses that mean "this client may not read the page" (public-only runs count them as blocked).
+_BLOCKED_HTTP = frozenset({401, 403, 429})
+#: Phrases of bot-check and access-block interstitials, matched in the page head only, so an article
+#: that merely discusses captchas further down is not mistaken for one.
+_CAPTCHA_MARKERS = (
+    "verify you are a human", "verify you are human", "are you a robot", "are you human",
+    "complete the security check", "please complete the captcha", "captcha",
+    "please enable js and disable any ad blocker", "attention required! | cloudflare",
+    "access to this page has been denied", "access denied", "just a moment...",
+    "unusual traffic from your computer",
+)
+
+
+def _blocked_page(res) -> bool:
+    """A 401/403/429 answer, or a page whose head reads like a captcha or access block."""
+    if getattr(res, "status", None) in _BLOCKED_HTTP:
+        return True
+    doc = getattr(res, "doc", None)
+    if doc is None:
+        return False
+    head = " ".join(
+        str(part or "") for part in (getattr(doc, "title", ""), (doc.text or doc.markdown or "")[:600])
+    ).lower()
+    return any(marker in head for marker in _CAPTCHA_MARKERS)
+
+
 def _is_unchecked(status: object) -> bool:
     """A liveness answer that says nothing about the page: ``unchecked_*`` and, read from an older run store,
     ``dead_timeout``, ``dead_connect`` or any ``dead_<code>`` other than 404/410. Verified through search."""
@@ -174,6 +200,8 @@ class Swarm:
         self.progress = progress or (lambda event, data: None)
         self._pages: dict[str, str | None] = {}
         self._page_stats: dict[str, int] = {}
+        #: Set from ``spec.public_only`` at the start of each run.
+        self._public_only = False
         self._url_counts: dict[str, int] = {}
         self._verifier_failures = 0
 
@@ -219,6 +247,7 @@ class Swarm:
 
         store = self.store or RunStore.create(spec.topic)
         self.store = store
+        self._public_only = spec.public_only
         store.write_manifest(
             topic=spec.topic, spec=spec.as_dict(), status="running", started_at=utcnow()
         )
@@ -336,6 +365,7 @@ class Swarm:
             ),
             "pages_fetched": self._page_stats.get("fetched", 0),
             "pages_readable": self._page_stats.get("readable", 0),
+            "pages_blocked": self._page_stats.get("blocked", 0),
             "round2_units": round2_units,
             "elapsed_s": round(time.monotonic() - started, 1),
             "aborted": aborted,
@@ -722,7 +752,11 @@ class Swarm:
         if not todo:
             return
         try:
-            results = await self.fetcher.fetch_many(todo)
+            if self._public_only:
+                # HTTP only (robots respected, never a browser), one attempt per URL.
+                results = await self.fetcher.fetch_many(todo, retries=False)
+            else:
+                results = await self.fetcher.fetch_many(todo)
         except BudgetExceeded:
             raise
         except Exception as exc:  # noqa: BLE001 - an unreadable page is a search-grounded check, not a failure
@@ -734,6 +768,11 @@ class Swarm:
                 body = res.doc.text or res.doc.markdown or ""
                 if len(body.split()) >= settings.verify_page_min_words:
                     text = body
+            if self._public_only and _blocked_page(res):
+                # Recorded once as not reachable; its URL is in self._pages, so no later
+                # round asks again, and a captcha page is never read as evidence.
+                text = None
+                self._page_stats["blocked"] = self._page_stats.get("blocked", 0) + 1
             self._pages[res.url] = text
         for url in todo:
             self._pages.setdefault(url, None)

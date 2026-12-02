@@ -118,6 +118,47 @@ def local_rates(iso3: str) -> list[dict]:
     return data.get(iso3, [])
 
 
+def _norm(name: str | None) -> str:
+    return " ".join((name or "").lower().split())
+
+
+def most_local(iso3: str, place: str | None, region: str | None) -> list[dict]:
+    """The curated rows that apply to a place, most local first.
+
+    Order: the city row (matched by case-insensitive name), then the state or
+    other sub-national row for ``region`` (or for the matched city's own
+    ``state`` when no region is given), then the national row. Rows are copies
+    that keep their ``source`` and ``as_of``; nothing is converted here.
+
+    A place with no curated city row falls back to the state rate, and the first
+    row returned says so in ``caveat``: several cities set a higher minimum than
+    their state, so the fallback can understate the floor.
+    """
+    rows = local_rates(to_iso3(iso3))
+    if not rows:
+        return []
+    want_city = _norm(place)
+    city = [
+        dict(r) for r in rows
+        if r.get("scope") == "city" and want_city and _norm(r.get("region")) == want_city
+        and (not region or not r.get("state") or _norm(r["state"]) == _norm(region))
+    ]
+    want_region = _norm(region) or (_norm(city[0].get("state")) if city else "")
+    sub = [
+        dict(r) for r in rows
+        if r.get("scope") not in ("city", "national") and want_region
+        and _norm(r.get("region")) == want_region
+    ]
+    national = [dict(r) for r in rows if r.get("scope") == "national"]
+    out = city + sub + national
+    if want_city and not city and out:
+        out[0]["caveat"] = (
+            f"no curated city row for {place!r}; this is the "
+            f"{out[0].get('scope', 'wider')} rate, and a city ordinance may set a higher one"
+        )
+    return out
+
+
 class MinWageClient:
     def __init__(self, *, timeout: float = 60.0) -> None:
         self._client = httpx.AsyncClient(

@@ -138,6 +138,10 @@ class SwarmSpec:
     #: Unit keys eligible for round 2+ (None: every cell). Lets a caller spend another
     #: round only on the cells whose evidence feeds its maths.
     round_units: frozenset[str] | None = None
+    #: Public pages only (DP-111 salary research): verification page fetches go through
+    #: the robots-respecting HTTP fetcher with one attempt each; a 401/403/429 or a
+    #: captcha page is counted as ``blocked`` and never retried or used as evidence.
+    public_only: bool = False
     #: Restricts the work matrix to these unit keys. Set on rehydration so a
     #: resumed run reproduces the original plan exactly, including whatever
     #: ``activates_when`` decided the first time — those callables cannot be
@@ -199,6 +203,7 @@ class SwarmSpec:
             "verifier_models": list(self.verifier_models) if self.verifier_models else None,
             "unit_reasoning": dict(self.unit_reasoning) if self.unit_reasoning else None,
             "round_units": sorted(self.round_units) if self.round_units is not None else None,
+            "public_only": self.public_only,
             "planned_units": [self.unit_key(t, d) for t, d in units],
             "work_units": len(units),
             "notes": self.notes,
@@ -256,5 +261,6 @@ class SwarmSpec:
             stop_after_supported=data.get("stop_after_supported", 0),
             stop_official_fields=dict(data.get("stop_official_fields") or {}),
             research_rounds=data.get("research_rounds", 1),
+            public_only=bool(data.get("public_only", False)),
             only_units=frozenset(planned) if planned else None,
         )

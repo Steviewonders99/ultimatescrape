@@ -23,6 +23,7 @@ from urllib.parse import urldefrag
 from ..config import settings
 from .extract import Extracted, now_iso
 from .http import FetchResult
+from .politeness import browser_allowed
 
 log = logging.getLogger("uscrape.browser")
 
@@ -162,7 +163,16 @@ class BrowserFetcher:
             else None,
         )
 
+    @staticmethod
+    def _refused(url: str) -> FetchResult:
+        log.info("[browser] %s: browser not allowed on this host (NO_BROWSER_HOSTS)", url)
+        return FetchResult(
+            url=url, ok=False, error="browser not allowed on this host (NO_BROWSER_HOSTS)"
+        )
+
     async def fetch(self, url: str) -> FetchResult:
+        if not browser_allowed(url):
+            return self._refused(url)
         res = await self._crawler.arun(url=url, config=self._run_config())
         return self._to_result(url, res, keep_raw=self.options.keep_raw)
 
@@ -182,8 +192,13 @@ class BrowserFetcher:
             ),
         )
         requested = list(urls)
-        results = await self._crawler.arun_many(
-            urls=requested, config=self._run_config(), dispatcher=dispatcher
+        permitted = [u for u in requested if browser_allowed(u)]
+        results = (
+            await self._crawler.arun_many(
+                urls=permitted, config=self._run_config(), dispatcher=dispatcher
+            )
+            if permitted
+            else []
         )
         # Crawl4AI's memory dispatcher returns in *completion* order. Mapping by
         # list position silently attaches pages to the wrong company whenever a
@@ -196,6 +211,9 @@ class BrowserFetcher:
         by_request = {key(getattr(res, "url", "")): res for res in results}
         ordered: list[FetchResult] = []
         for url in requested:
+            if not browser_allowed(url):
+                ordered.append(self._refused(url))
+                continue
             res = by_request.get(key(url))
             if res is None:
                 ordered.append(
