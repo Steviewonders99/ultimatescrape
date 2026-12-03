@@ -118,6 +118,14 @@ def local_rates(iso3: str) -> list[dict]:
     return data.get(iso3, [])
 
 
+def not_reachable(iso3: str) -> list[dict]:
+    """Places whose official page was blocked or showed no figure: recorded, never given a rate."""
+    if not _LOCAL_PATH.exists():
+        return []
+    data = json.loads(_LOCAL_PATH.read_text())
+    return [e for e in data.get("_not_reachable", []) if e.get("iso3") == iso3]
+
+
 class NeedsRegion(ValueError):
     """A US place with no curated city row and no state: the floor cannot be chosen.
 
@@ -221,11 +229,21 @@ def most_local(iso3: str, place: str | None, region: str | None) -> list[dict]:
     ]
     national = [dict(r) for r in rows if r.get("scope") == "national"]
     out = city + sub + national
+    caveats = []
+    if want_region and not sub:
+        gap = next((e for e in not_reachable(iso3) if _norm(e.get("region")) == want_region), None)
+        if gap:
+            caveats.append(
+                f"{gap['region']} state rate not reachable ({gap['status']}); the rate shown may "
+                "understate the floor"
+            )
     if want_city and not city and out:
-        out[0]["caveat"] = (
+        caveats.append(
             f"no curated city row for {place!r}; this is the "
             f"{out[0].get('scope', 'wider')} rate, and a city ordinance may set a higher one"
         )
+    if caveats and out:
+        out[0]["caveat"] = "; ".join(caveats)
     return out
 
 

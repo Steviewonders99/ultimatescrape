@@ -186,3 +186,80 @@ def test_most_local_returns_copies():
     rows = most_local("USA", "Culver City", "California")
     rows[0]["rate"] = 0
     assert most_local("USA", "Culver City", "California")[0]["rate"] == 16.9
+
+
+# ── DP-111: all 50 states + DC, each read from its own labour-department page ─
+
+_US_ALL = {
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA", "HI", "ID", "IL", "IN",
+    "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH",
+    "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT",
+    "VT", "VA", "WA", "WV", "WI", "WY",
+}
+
+
+def _usa_states():
+    data = json.loads(_LOCAL_PATH.read_text())
+    rows = {r["abbr"]: r for r in data["USA"] if r.get("scope") == "state" and r.get("abbr")}
+    unreachable = {e["abbr"]: e for e in data["_not_reachable"] if e.get("abbr")}
+    return rows, unreachable
+
+
+def test_every_state_and_dc_is_a_row_or_recorded_unreachable():
+    rows, unreachable = _usa_states()
+    assert set(rows) | set(unreachable) == _US_ALL
+    assert not set(rows) & set(unreachable)
+
+
+def test_state_rows_carry_quote_dates_and_source():
+    rows, _ = _usa_states()
+    for code, r in rows.items():
+        assert r["source"].startswith("https://"), code
+        assert r["quote"] and r["retrieved"] == "2026-12-02" and r["as_of"], code
+        assert (r["unit"], r["currency"]) == ("hour", "USD")
+        assert r["rate"] >= 7.25, code           # the federal floor is never undercut
+        # the figure is in the page's own words (or the row says federal applies)
+        assert f"{r['rate']:.2f}".rstrip("0").rstrip(".") in r["quote"].replace(",", "") or (
+            "federal $7.25 applies" in r.get("note", "")
+        ), code
+
+
+def test_unreachable_states_have_no_number():
+    _, unreachable = _usa_states()
+    for code, e in unreachable.items():
+        assert "rate" not in e and e["status"].startswith("not reachable, verify by hand"), code
+
+
+def test_states_below_federal_say_federal_applies():
+    rows, _ = _usa_states()
+    for code in ("AL", "GA", "MS"):
+        assert rows[code]["rate"] == 7.25 and "federal $7.25 applies" in rows[code]["note"]
+
+
+def test_boston_ma_state_rate_not_reachable_is_said_not_hidden():
+    rows = most_local("US", "Boston", "MA")
+    assert [r["scope"] for r in rows] == ["national"]
+    assert "Massachusetts" in rows[0]["caveat"] and "not reachable" in rows[0]["caveat"]
+
+
+def test_chicago_il_gets_the_illinois_floor():
+    rows = most_local("US", "Chicago", "IL")
+    assert [r["region"] for r in rows] == ["Illinois", "Federal floor"]
+    assert rows[0]["rate"] == 15.0 and "Chicago" in rows[0]["caveat"]
+
+
+def test_more_local_rows_still_win():
+    assert [r["region"] for r in most_local("US", "Culver City", "CA")][:2] == ["Culver City", "California"]
+    assert most_local("US", "New York City", "NY")[0]["rate"] == 17.0
+    assert most_local("US", "Buffalo", "NY")[0]["region"] == "New York"
+
+
+def test_dc_and_washington_updated_to_2026():
+    dc = most_local("US", None, "DC")[0]
+    assert (dc["rate"], dc["as_of"]) == (18.4, "2026-07-01")
+    wa = most_local("US", "Spokane", "WA")[0]
+    assert (wa["region"], wa["rate"], wa["as_of"]) == ("Washington state", 17.13, "2026-01-01")
+
+
+def test_state_abbreviation_matches_without_full_name():
+    assert most_local("USA", None, "TX")[0]["caveat"].startswith("Texas state rate not reachable")
