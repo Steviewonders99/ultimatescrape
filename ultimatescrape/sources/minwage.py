@@ -118,6 +118,14 @@ def local_rates(iso3: str) -> list[dict]:
     return data.get(iso3, [])
 
 
+def not_reachable(iso3: str) -> list[dict]:
+    """Places whose official page was blocked or showed no figure: recorded, never given a rate."""
+    if not _LOCAL_PATH.exists():
+        return []
+    data = json.loads(_LOCAL_PATH.read_text())
+    return [e for e in data.get("_not_reachable", []) if e.get("iso3") == iso3]
+
+
 class NeedsRegion(ValueError):
     """A US place with no curated city row and no state: the floor cannot be chosen.
 
@@ -191,6 +199,10 @@ def most_local(iso3: str, place: str | None, region: str | None) -> list[dict]:
     curated row and no state raises :class:`NeedsRegion` instead of returning the
     federal floor. Any other uncurated place falls back to the wider rate, and the
     first row says so in ``caveat``: a city ordinance may set a higher one.
+
+    A state whose official page was unreachable returns one row with ``rate: None``,
+    ``available: False`` and ``status: "not available: <State> rate not verified
+    (source unreachable)"`` and no national row: an unread state never falls to $7.25.
     """
     iso3 = to_iso3(iso3)
     rows = local_rates(iso3)
@@ -220,12 +232,27 @@ def most_local(iso3: str, place: str | None, region: str | None) -> list[dict]:
         and want_region in _names(r)
     ]
     national = [dict(r) for r in rows if r.get("scope") == "national"]
+    if want_region and not sub:
+        gap = next((e for e in not_reachable(iso3) if _norm(e.get("region")) == want_region), None)
+        if gap:
+            # Never fall back to the national floor for a state whose own rate could not be
+            # read: the federal $7.25 would quietly understate it. Federal applies only where
+            # the state's own source says so (a row with ``federal_applies``).
+            return city + [{
+                "region": gap["region"], "scope": "state", "rate": None, "available": False,
+                "status": f"not available: {gap['region']} rate not verified (source unreachable)",
+                "reason": gap.get("status", ""), "source": gap.get("source", ""),
+                "retrieved": gap.get("retrieved", ""),
+            }]
     out = city + sub + national
+    caveats = []
     if want_city and not city and out:
-        out[0]["caveat"] = (
+        caveats.append(
             f"no curated city row for {place!r}; this is the "
             f"{out[0].get('scope', 'wider')} rate, and a city ordinance may set a higher one"
         )
+    if caveats and out:
+        out[0]["caveat"] = "; ".join(caveats)
     return out
 
 
