@@ -233,13 +233,33 @@ def test_unreachable_states_have_no_number():
 def test_states_below_federal_say_federal_applies():
     rows, _ = _usa_states()
     for code in ("AL", "GA", "MS"):
-        assert rows[code]["rate"] == 7.25 and "federal $7.25 applies" in rows[code]["note"]
+        r = rows[code]
+        assert r["rate"] == 7.25 and r["federal_applies"] is True
+        assert "no state minimum" in r["note"] and "federal $7.25 applies" in r["note"]
+        assert r["quote"] and r["source"].startswith("https://")
 
 
-def test_boston_ma_state_rate_not_reachable_is_said_not_hidden():
+def test_unreachable_state_is_not_available_never_federal():
     rows = most_local("US", "Boston", "MA")
-    assert [r["scope"] for r in rows] == ["national"]
-    assert "Massachusetts" in rows[0]["caveat"] and "not reachable" in rows[0]["caveat"]
+    assert len(rows) == 1
+    ma = rows[0]
+    assert ma["available"] is False and ma["rate"] is None
+    assert ma["status"] == "not available: Massachusetts rate not verified (source unreachable)"
+    assert not [r for r in rows if r.get("scope") == "national" or r.get("rate") == 7.25]
+
+
+def test_unreachable_state_without_city_is_not_available():
+    rows = most_local("USA", None, "Texas")
+    assert [r["status"] for r in rows] == [
+        "not available: Texas rate not verified (source unreachable)"
+    ]
+
+
+def test_follows_federal_state_returns_its_own_row_then_federal():
+    rows = most_local("US", "Birmingham", "AL")
+    assert [r["region"] for r in rows] == ["Alabama", "Federal floor"]
+    assert rows[0]["federal_applies"] is True and rows[0]["rate"] == 7.25
+    assert "no state minimum; federal $7.25 applies" in rows[0]["note"]
 
 
 def test_chicago_il_gets_the_illinois_floor():
@@ -262,4 +282,5 @@ def test_dc_and_washington_updated_to_2026():
 
 
 def test_state_abbreviation_matches_without_full_name():
-    assert most_local("USA", None, "TX")[0]["caveat"].startswith("Texas state rate not reachable")
+    assert most_local("USA", None, "TX")[0]["region"] == "Texas"
+    assert most_local("USA", None, "VA")[0]["region"] == "Virginia"
